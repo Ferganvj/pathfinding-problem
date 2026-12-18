@@ -11,7 +11,9 @@ import matplotlib.pyplot as plt
 import streamlit as st
 
 from cbs_sim.api import SimulatorAPI
-from cbs_sim.render import draw_scene
+from cbs_sim.render import cell_at_pixel, draw_scene, figure_image
+from cbs_sim.types import Cell
+from streamlit_image_coordinates import streamlit_image_coordinates
 
 
 st.set_page_config(page_title="CBS Pathfinder", layout="wide", initial_sidebar_state="expanded")
@@ -125,6 +127,13 @@ with st.sidebar:
             api.request("POST", "/agents")
             st.rerun()
 
+    if api.agents:
+        st.markdown("**Place by clicking**")
+        ids = [a.id for a in api.agents]
+        place_id = st.selectbox("Robot", ids, key="place_id")
+        place_kind = st.radio("Click sets", ["Start", "Goal"], horizontal=True, key="place_kind")
+        st.caption("Click any cell on the grid. Clicking a wall removes it.")
+
     for a in api.agents:
         row_l, row_r = st.columns([5, 1])
         with row_l:
@@ -176,10 +185,29 @@ left, right = st.columns([2, 1])
 
 with left:
     fig = draw_scene(api)
-    st.pyplot(fig, width="stretch")
+    image = figure_image(fig)
+    click = streamlit_image_coordinates(image, width="stretch", key="grid_click", cursor="crosshair")
+    if click and api.agents and click.get("unix_time") != st.session_state.get("last_click"):
+        st.session_state["last_click"] = click.get("unix_time")
+        cell = cell_at_pixel(
+            fig, click["x"] * image.width / click["width"], click["y"] * image.height / click["height"],
+            api.grid.rows, api.grid.cols,
+        )
+        if cell:
+            field = st.session_state.get("place_kind", "Start").lower()
+            aid = st.session_state.get("place_id", api.agents[0].id)
+            res = api.request("PUT", f"/agents/{aid}", {field: Cell(*cell)})
+            if res.status == 200:
+                st.toast(f"{aid} {field} set to ({cell[0]},{cell[1]})")
+            else:
+                st.toast(res.data["error"])
+            plt.close(fig)
+            st.rerun()
     plt.close(fig)
     if api.solution:
         status = ""
+    elif api.plan_error:
+        status = f"  ·  no plan: {api.plan_error}"
     elif api.last_result is None:
         status = "  ·  no plan yet: press Solve"
     else:

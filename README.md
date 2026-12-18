@@ -25,7 +25,7 @@ pip install -r requirements.txt
 streamlit run app.py
 ```
 
-Streamlit prints a local URL (usually http://localhost:8501). In the sidebar, press **Solve** to plan and **Start** to animate. You can also change the grid size, obstacle density, number of agents and congestion settings there. The right panel shows the solver log and the CBS constraint tree.
+Streamlit prints a local URL (usually http://localhost:8501). In the sidebar, press **Solve** to plan and **Start** to animate. To place a robot yourself, choose it under **Place by clicking**, choose whether a click sets its start or its goal, then click any cell on the grid. Clicking a wall removes it. You can also change the grid size, obstacle density, number of agents and congestion settings in the sidebar. The right panel shows the solver log and the CBS constraint tree.
 
 To run the planner without a UI:
 
@@ -108,7 +108,7 @@ v2-cbs-robot/
     render.py         draws the grid (shared by the app and the GIF script)
   app.py              Streamlit UI
   demo.py             headless example
-  tests/              pytest suite for CBS and A*
+  tests/              pytest suite (CBS, A*, maps, placement)
   scripts/            record_demo.py: re-records the README GIF
 ```
 
@@ -117,7 +117,7 @@ v2-cbs-robot/
 - **The solver can give up.** CBS stops after 240 constraint-tree nodes or 3.5 seconds, and A* stops at a time horizon of `max(60, rows × cols)` steps. If no conflict-free set is found within those limits, the app reports "no plan" and the agents stay at their starts. This happens mostly with many agents on dense obstacle maps.
 - **No optimality claim when congestion is on.** A* minimises path length plus the congestion penalty, but CBS ranks nodes by path length only. With congestion off, this is standard CBS on sum-of-costs.
 - **The congestion "prediction" is synthetic.** It is a set of drifting Gaussian hotspots whose future positions are computed from a formula, not a learned model.
-- **Random placement doesn't check reachability.** Shuffling agents can put a goal somewhere its robot can't reach. A* then searches until it gives up, and the app reports no plan. Shuffle again to get a new layout.
+- **Some layouts have no solution.** Generated maps never contain sealed-off areas, so every goal can be reached. But robots can still block each other, for example two robots that must swap ends of a one-cell-wide corridor. The app checks for shared cells and walled-off goals before solving and reports them straight away. Anything else is left to CBS and its limits.
 - **Agent priority has no effect on the result.** It only changes the order in which agents get their first independent plans.
 
 ## Background

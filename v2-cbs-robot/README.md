@@ -25,6 +25,7 @@ python -m pytest tests
 - **Grid:** rows (8–28), columns (10–36), obstacle density (0–35 %), and a button to regenerate the world.
 - **Congestion:** mode `off`, `static` or `predictive`, plus an avoidance weight (0–10) that sets how strongly A* avoids busy cells. Congestion changes the routes but isn't drawn on the grid.
 - **Agents:** shuffle starts and goals, add or remove agents.
+- **Place by clicking:** choose a robot and whether a click sets its start or its goal, then click any cell on the grid. Clicking a wall removes it. Placing on another robot's start or goal is refused.
 - **Right panel:** solver log, the CBS constraint tree (each node's added constraint and cost), and a trace of internal API calls.
 - **Metrics row:** total cost, constraint-tree nodes, conflicts resolved, compute time, makespan and A* expansions.
 
@@ -33,15 +34,15 @@ python -m pytest tests
 ```
 cbs_sim/
   types.py        dataclasses: Cell, Agent, constraints, conflicts, CBS nodes, config
-  grid.py         grid, seeded obstacle generation, 4-neighbour + wait moves
+  grid.py         grid, seeded obstacle generation (no sealed pockets), 4-neighbour + wait moves
   astar.py        space-time A* with vertex/edge constraints and congestion cost
   cbs.py          high-level CBS: conflict detection, branching, budgets
   congestion.py   synthetic congestion field (drifting Gaussian hotspots)
   api.py          SimulatorAPI: in-memory REST-style router the UI calls
-  render.py       draws the grid, routes, agents and legend
+  render.py       draws the grid, routes, agents and legend; maps clicks to cells
 app.py            Streamlit UI (theme in .streamlit/config.toml)
 demo.py           headless example
-tests/            pytest suite for CBS and A*
+tests/            pytest suite: CBS, A*, map connectivity, placement and click mapping
 scripts/
   record_demo.py  re-records docs/cbs-demo.gif with the app's renderer
 ```

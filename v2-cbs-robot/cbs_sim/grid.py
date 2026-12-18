@@ -1,5 +1,6 @@
 """Grid model and helpers."""
 from __future__ import annotations
+from collections import deque
 from typing import Callable, List
 from .types import Cell
 
@@ -48,7 +49,72 @@ def make_grid(rows: int, cols: int, obstacle_density: float, seed: int = 1) -> G
         y = int(rng() * rows)
         g.obstacles.add(cell_key(Cell(x, y)))
         attempts += 1
+    connect_regions(g)
     return g
+
+
+def free_regions(grid: Grid) -> List[set]:
+    """Connected groups of open cells (4-neighbour), largest first, as sets of (x, y)."""
+    seen: set = set()
+    regions: List[set] = []
+    for y in range(grid.rows):
+        for x in range(grid.cols):
+            if (x, y) in seen or not is_free(grid, Cell(x, y)):
+                continue
+            region = {(x, y)}
+            queue = deque([(x, y)])
+            seen.add((x, y))
+            while queue:
+                cx, cy = queue.popleft()
+                for nx, ny in ((cx + 1, cy), (cx - 1, cy), (cx, cy + 1), (cx, cy - 1)):
+                    if (nx, ny) not in seen and is_free(grid, Cell(nx, ny)):
+                        seen.add((nx, ny))
+                        region.add((nx, ny))
+                        queue.append((nx, ny))
+            regions.append(region)
+    regions.sort(key=len, reverse=True)
+    return regions
+
+
+def reachable_from(grid: Grid, start: Cell) -> set:
+    """All open cells reachable from start, as (x, y) tuples."""
+    for region in free_regions(grid):
+        if (start.x, start.y) in region:
+            return region
+    return set()
+
+
+def connect_regions(grid: Grid) -> None:
+    """Remove the fewest obstacles needed so every open cell can reach every other.
+
+    For each sealed-off region, a 0-1 BFS finds the route to the main region that
+    crosses the fewest obstacles, and those obstacles are removed.
+    """
+    regions = free_regions(grid)
+    while len(regions) > 1:
+        main, pocket = regions[0], regions[-1]
+        dist = {c: 0 for c in pocket}
+        parent: dict = {c: None for c in pocket}
+        queue = deque(pocket)
+        end = None
+        while queue:
+            cx, cy = queue.popleft()
+            if (cx, cy) in main:
+                end = (cx, cy)
+                break
+            for nx, ny in ((cx + 1, cy), (cx - 1, cy), (cx, cy + 1), (cx, cy - 1)):
+                if not (0 <= nx < grid.cols and 0 <= ny < grid.rows):
+                    continue
+                step = 1 if f"{nx},{ny}" in grid.obstacles else 0
+                nd = dist[(cx, cy)] + step
+                if nd < dist.get((nx, ny), 1 << 30):
+                    dist[(nx, ny)] = nd
+                    parent[(nx, ny)] = (cx, cy)
+                    (queue.appendleft if step == 0 else queue.append)((nx, ny))
+        while end is not None:
+            grid.obstacles.discard(f"{end[0]},{end[1]}")
+            end = parent[end]
+        regions = free_regions(grid)
 
 
 def is_free(grid: Grid, c: Cell) -> bool:

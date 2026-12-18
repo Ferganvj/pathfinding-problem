@@ -7,7 +7,7 @@ from typing import Any, Callable, List, Optional
 from .types import (
     Agent, Cell, LogEntry, MetricsSnapshot, SimConfig, Solution,
 )
-from .grid import Grid, make_grid, is_free, cell_key, eq_cell
+from .grid import Grid, make_grid, is_free, cell_key, eq_cell, reachable_from
 from .congestion import CongestionField, make_congestion, run_predictive_model
 from .cbs import CBSResult, solve_cbs
 
@@ -97,6 +97,7 @@ class SimulatorAPI:
         self.tick = 0
         self.running = False
         self.api_calls: List[ApiCall] = []
+        self.plan_error: Optional[str] = None
 
         self._seed_agents(4)
         self._log("info", "Simulator booted. Ready to plan.")
@@ -140,6 +141,9 @@ class SimulatorAPI:
         data: Any = None
         try:
             data = self._route(method, path, body)
+        except ValueError as ex:
+            status = 400
+            data = {"error": str(ex)}
         except Exception as ex:
             status = 500
             data = {"error": str(ex)}
@@ -212,6 +216,24 @@ class SimulatorAPI:
         self._log("info", f"DELETE /agents/{agent_id}")
 
     def _update_agent(self, agent_id: str, patch: dict) -> None:
+        for field in ("start", "goal"):
+            if field not in patch:
+                continue
+            cell = patch[field]
+            if not (0 <= cell.x < self.grid.cols and 0 <= cell.y < self.grid.rows):
+                raise ValueError(f"({cell.x},{cell.y}) is outside the grid")
+            for other in self.agents:
+                if other.id == agent_id:
+                    continue
+                if eq_cell(getattr(other, field), cell):
+                    raise ValueError(f"({cell.x},{cell.y}) is already {other.id}'s {field}")
+            # Clearing an obstacle never disconnects the map, so every cell stays reachable.
+            self.grid.obstacles.discard(cell_key(cell))
+        if "start" in patch or "goal" in patch:
+            self.solution = None
+            self.tick = 0
+            self.running = False
+            self.plan_error = None
         new_agents: List[Agent] = []
         for a in self.agents:
             if a.id == agent_id:
@@ -274,6 +296,16 @@ class SimulatorAPI:
         if not self.agents:
             self._log("warn", "No agents to plan for")
             return None
+        problem = self._precheck()
+        if problem:
+            self.plan_error = problem
+            self.solution = None
+            self.last_result = None
+            self.metrics = MetricsSnapshot()
+            self.tick = 0
+            self._log("warn", f"POST /plan refused: {problem}")
+            return None
+        self.plan_error = None
         c = self.config
         self._log("info", f"POST /plan -> CBS over {len(self.agents)} agents")
         weight = (
@@ -339,11 +371,29 @@ class SimulatorAPI:
             self._log("warn", f"No solution within budget. Tree={len(result.tree)}")
         return result
 
+    def _precheck(self) -> Optional[str]:
+        """Problems CBS can't solve, found in milliseconds instead of a full search."""
+        for field in ("start", "goal"):
+            seen: dict = {}
+            for a in self.agents:
+                k = cell_key(getattr(a, field))
+                if k in seen:
+                    return f"{seen[k]} and {a.id} share the same {field} cell"
+                seen[k] = a.id
+        for a in self.agents:
+            if not is_free(self.grid, a.start):
+                return f"{a.id}'s start is on an obstacle"
+            if (a.goal.x, a.goal.y) not in reachable_from(self.grid, a.start):
+                return f"{a.id}'s goal can't be reached from its start (walled off)"
+        return None
+
     def _start(self) -> None:
         if self.running:
             return
         if self.solution is None:
             self._solve()
+        if self.solution is None:
+            return
         self.running = True
         self._log("info", "POST /sim/start")
 

@@ -18,7 +18,7 @@ import matplotlib.pyplot as plt
 from cbs_sim.api import SimulatorAPI
 from cbs_sim.render import draw_scene
 
-SEED, AGENTS, SUBSTEPS, FPS, HOLD = 17, 6, 4, 12, 14
+SEED, AGENTS, SUBSTEPS, FPS, HOLD = 11, 6, 4, 12, 14
 
 
 def main(out: str) -> None:

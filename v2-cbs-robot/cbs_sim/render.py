@@ -110,3 +110,22 @@ def draw_scene(api, t: float | None = None, legend: bool = True, figsize=(9.2, 7
             lg.get_title().set_color(SUB)
             lg.get_title().set_fontweight("bold")
     return fig
+
+
+def figure_image(fig):
+    """Render a figure to a PIL image at its native pixel size."""
+    from PIL import Image
+
+    fig.canvas.draw()
+    return Image.frombuffer("RGBA", fig.canvas.get_width_height(), fig.canvas.buffer_rgba()).convert("RGB")
+
+
+def cell_at_pixel(fig, px: float, py: float, rows: int, cols: int):
+    """Grid cell (x, y) under a pixel of the rendered figure (origin top-left), or None."""
+    ax = fig.axes[0]
+    height = fig.canvas.get_width_height()[1]
+    gx, gy = ax.transData.inverted().transform((px, height - py))
+    x, y = int(round(gx)), int(round(gy))
+    if 0 <= x < cols and 0 <= y < rows:
+        return x, y
+    return None

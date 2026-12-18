@@ -88,5 +88,5 @@ def test_random_scenarios_have_no_collisions(seed):
     api.request("POST", "/agents/shuffle", {"count": 5})
     api.request("POST", "/plan")
     if api.solution is None:
-        pytest.skip("no plan: node budget hit, or a random goal is unreachable")
+        pytest.skip("no plan: solver hit its node budget for this seed")
     assert collisions(api.solution) == []
