@@ -1,74 +1,112 @@
-# Artificial Intelligence project - Multi robot path planning problem
+# Multi-robot path planning with Conflict-Based Search
 
-## Multi agent path finding problem using A* Heuristic
+Plans collision-free paths for several robots on a shared grid. Each robot has its own start and goal. The planner uses Conflict-Based Search (CBS), with a space-time A* search planning each robot's path, and an interactive simulator shows the robots moving.
 
-The multi-robot path planning problem is the problem of finding optimal (or close to optimal) paths for n robots simultaneously without collisions where each robot has a designated start and goal state. This problem can be solved in different ways, ranging from greedy search methods to heuristic algorithms.
+![Six robots following CBS paths on a 22×16 grid](docs/cbs-demo.gif)
 
-The following videos can be insightful:
+*Six robots on a 22×16 grid with obstacles. CBS found and resolved 6 conflicts between their first-pass paths. The coloured background is the congestion field the planner steers around. Dashed lines are the planned paths, rings are starts and diamonds are goals.*
 
-- https://www.youtube.com/watch?v=VJkFHIUHHXw (View the bit from 1:30 – 4:45. You can view the rest of the video but the content is based on a course and may be a bit advanced.)
+## How to run
 
-- Amazon is run by robots? https://www.youtube.com/watch?v=TUx-ljgB-5Q
+Tested with Python 3.12.
 
-The goal is to implement a program that creates a grid (environment in which the robots operate) and initial information which includes the number of robots (at least 3), their starting and goal positions on the grid, as well as the position of obstacles. The program should show how the robots traverse their paths to their goal states on the grid.
+```bash
+git clone https://github.com/Ferganvj/pathfinding-problem.git
+cd pathfinding-problem
+python -m venv venv
+source venv/bin/activate        # Windows: venv\Scripts\activate
+```
 
-The program must be able to:
+### v2: CBS simulator (Streamlit)
 
-i) Read the input (number of robots, start & goal states, position of obstacles, etc.)
+```bash
+cd v2-cbs-robot
+pip install -r requirements.txt
+streamlit run app.py
+```
 
-ii) Show the movement of the robots.
+Streamlit prints a local URL (usually http://localhost:8501). In the sidebar, press **Solve** to plan and **Start** to animate. You can also change the grid size, obstacle density, number of agents and congestion settings there. The right panel shows the solver log and the CBS constraint tree.
 
-iii) Display the output.
+To run the planner without a UI:
 
-## v2 - Evolution Marker
+```bash
+python demo.py
+```
 
-This project was originally implemented as a basic pathfinding algorithm.
-It has since been redesigned into a more structured and visually interpretable system, focusing on clarity, visualization and improved architecture.
+This prints the agents, the solve metrics (cost, constraint-tree nodes, conflicts, makespan) and the first few steps of each path.
 
-### Improvements
+### v1: original A* version (pygame)
 
-- Added visual representation of pathfinding process
-- Refactored algorithm structure for clarity
-- Improved design for extensibility
-- Enhanced readability and system layout
-- Some structural improvements were assisted using AI tools to enhance readability and visualization quality
+From the repo root:
 
-### What changed?
+```bash
+pip install -r requirements.txt
+python main.py
+```
 
-Conflict-Based Search with A* guarantees collision-free paths through two layers working together. Here's how it actually works in the code:
+| Input | Action |
+|---|---|
+| Left click | Add an agent |
+| Middle click | Toggle an obstacle |
+| Right click | Set the target |
+| Space | Plan and move |
+| R | Reset |
 
-> Layer 1 — High-level CBS detects conflicts
+![v1: three agents planning around obstacles to one target](docs/v1-astar.png)
 
-After planning each agent independently, CBS scans all paths simultaneously, timestep by timestep, looking for two types of conflict:
+In v1, each agent plans its own A* route to a shared target. v2 builds on this by having the agents coordinate so their paths never collide.
 
-- Vertex conflict: two agents in the same cell at the same time:
-    - Agent A and Agent B both at (5,3) at t=7
+## How it works
 
-- Edge conflict: two agents swapping positions in the same step (they'd pass through each other):
-    - Agent A moves (3,4)→(4,4) *while* 
-    - Agent B moves (4,4)→(3,4) between t=6 and t=7
+CBS keeps paths collision-free with two layers that work together.
 
-When a conflict is found, CBS branches the constraint tree and it creates two child nodes, one that tells A *"you cannot be there"* and one that tells B *"you cannot be there"*. Only the affected agent is re-planned.
+### High level: CBS finds conflicts
 
->Layer 2 — Low-level A enforces the constraints
+First, every agent is planned on its own, ignoring the others. CBS then steps through all the paths one timestep at a time, looking for two kinds of conflict:
 
-- A* does not plan in 2D space, it plans in (cell, time) space. Every constraint passed down from CBS is checked at each expansion:
+- **Vertex conflict:** two agents in the same cell at the same time.
+  For example, A and B are both at (5, 3) at t = 7.
+- **Edge conflict:** two agents swap cells in the same step, so they would pass through each other.
+  For example, A moves (3, 4) → (4, 4) while B moves (4, 4) → (3, 4) between t = 6 and t = 7.
 
-- A vertex constraint (agent, cell, t) makes that state illegal.
+When CBS finds a conflict, it branches the constraint tree into two child nodes. One tells agent A "you can't be there at that time", the other tells agent B the same. Only the constrained agent is re-planned in each child. CBS always expands the open node with the lowest total path cost next.
 
- A* will never expand through it.
-An edge constraint (agent, from, to, t) removes that move entirely from the neighbour list.
-This continues up the constraint tree until a plan set with zero conflicts is found. That final set is provably collision-free by construction.
+### Low level: space-time A* respects the constraints
 
-## Nuances
+A* searches over (cell, time) states rather than plain grid cells, so waiting in place is a valid move. Every constraint passed down from CBS is checked during the search:
 
-What could still look like a collision in the UI?
+- A **vertex constraint** (agent, cell, t) makes that state illegal, so A* never expands through it.
+- An **edge constraint** (agent, from, to, t) removes that move from the neighbour list.
 
-1. If two agents appear to overlap visually, it's almost always one of these:
+Each step costs 1. When congestion is turned on, A* also adds `congestion(cell, t) × weight` to each step, so agents avoid busy areas when it is cheap to do so.
 
-    - The plan succeeded but the animation renders two agents on the same pixel because their cells are adjacent and the sprite is larger than a cell *thus* not a true collision.
+This repeats down the constraint tree until CBS finds a set of paths with no conflicts. A set found this way has no vertex or edge conflicts, because CBS only accepts a solution once it has checked every pair of agents at every timestep.
 
-2. The solver hit *maxNodes* or *maxT* budget and returned null, so agents fall back to their start positions.
+### Code layout
 
-Yes, this needs fixing.
+```
+core/                 v1: pygame app with single-agent A*
+main.py               v1 entry point
+v2-cbs-robot/
+  cbs_sim/
+    cbs.py            high-level CBS and conflict detection
+    astar.py          low-level space-time A* with constraints
+    congestion.py     synthetic congestion field
+    grid.py           grid, obstacles, neighbours
+    api.py            in-memory REST-style API used by the UI
+  app.py              Streamlit UI
+  demo.py             headless example
+```
 
+## Known limitations
+
+- **The solver can give up.** CBS stops after 240 constraint-tree nodes or 3.5 seconds, and A* stops at a time horizon of `max(60, rows × cols)` steps. If no conflict-free set is found within those limits, the app reports "no plan" and the agents stay at their starts. This happens mostly with many agents on dense obstacle maps.
+- **No optimality claim when congestion is on.** A* minimises path length plus the congestion penalty, but CBS ranks nodes by path length only. With congestion off, this is standard CBS on sum-of-costs.
+- **The congestion "prediction" is synthetic.** It is a set of drifting Gaussian hotspots whose future positions are computed from a formula, not a learned model.
+- **Agent priority has no effect on the result.** It only changes the order in which agents get their first independent plans.
+
+## Background
+
+This project began a few years ago as a university AI assignment: build a grid world with at least three robots, obstacles, and start and goal positions, then show the robots finding their way to their goals. I designed and built that first version (v1) entirely on my own: the pygame interface, the grid and agent model, and the A* planner. It's still one of the projects I'm proudest of.
+
+v2 builds on it. I added Conflict-Based Search so the robots plan around each other instead of independently, plus a simulator for watching and inspecting the search. I used AI tools to help with parts of the v2 restructuring and visualisation.
