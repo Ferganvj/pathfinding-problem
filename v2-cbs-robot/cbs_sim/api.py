@@ -12,9 +12,11 @@ from .congestion import CongestionField, make_congestion, run_predictive_model
 from .cbs import CBSResult, solve_cbs
 
 
+# Muted agent colours, checked for colour-blind separation and 3:1 contrast on white.
+# Past eight agents the colours repeat; the agent ID on each marker keeps them distinct.
 PALETTE = [
-    "#22d3ee", "#a855f7", "#f59e0b", "#10b981", "#ef4444",
-    "#ec4899", "#3b82f6", "#84cc16", "#f97316", "#14b8a6",
+    "#2563b8", "#d0611a", "#0a9384", "#b07f0a",
+    "#8645b8", "#3f8f22", "#5a4fd0", "#c03a32",
 ]
 
 

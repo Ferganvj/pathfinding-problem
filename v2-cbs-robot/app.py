@@ -7,12 +7,11 @@ from __future__ import annotations
 import math
 import time
 
-import numpy as np
 import matplotlib.pyplot as plt
-from matplotlib.patches import Circle, Polygon, Rectangle
 import streamlit as st
 
 from cbs_sim.api import SimulatorAPI
+from cbs_sim.render import draw_scene
 
 
 st.set_page_config(page_title="CBS Pathfinder", layout="wide", initial_sidebar_state="expanded")
@@ -20,11 +19,14 @@ st.set_page_config(page_title="CBS Pathfinder", layout="wide", initial_sidebar_s
 st.markdown(
     """
     <style>
-      .block-container { padding: 1rem 1.5rem; max-width: 100%; }
-      .stApp { background: #0b0f17; color: #e2e8f0; }
-      [data-testid="stSidebar"] { background: #0d121d; }
-      [data-testid="stMetricValue"] { font-family: 'JetBrains Mono', monospace; }
+      .block-container { padding: 1.5rem 2rem; max-width: 100%; }
+      [data-testid="stSidebar"] { border-right: 1px solid #e3e6ea; }
       div[data-testid="stSidebarUserContent"] { padding-top: 1rem; }
+      [data-testid="stMetric"] {
+        background: #ffffff; border: 1px solid #e3e6ea; border-radius: 8px; padding: 10px 14px;
+      }
+      [data-testid="stMetricLabel"] p { color: #59636e; font-size: 12px; }
+      [data-testid="stMetricValue"] { font-size: 22px; font-weight: 600; }
     </style>
     """,
     unsafe_allow_html=True,
@@ -43,21 +45,21 @@ cfg = api.config
 # ===================== Sidebar — Configuration =====================
 with st.sidebar:
     st.markdown("### CBS Planner")
-    st.caption(f"{'🟢 RUNNING' if api.running else '⚪ IDLE'}   ·   t = {api.tick}")
+    st.caption(f"{'Running' if api.running else 'Idle'}  ·  t = {api.tick}")
     st.divider()
 
     st.markdown("**Simulation**")
     s1, s2, s3 = st.columns(3)
     with s1:
-        if st.button("⏸ Pause" if api.running else "▶ Start", use_container_width=True):
+        if st.button("Pause" if api.running else "Start", width="stretch"):
             api.request("POST", "/sim/stop" if api.running else "/sim/start")
             st.rerun()
     with s2:
-        if st.button("↺ Reset", use_container_width=True):
+        if st.button("Reset", width="stretch"):
             api.request("POST", "/sim/reset")
             st.rerun()
     with s3:
-        if st.button("⚙ Solve", use_container_width=True):
+        if st.button("Solve", width="stretch"):
             api.request("POST", "/plan")
             st.rerun()
 
@@ -83,7 +85,7 @@ with st.sidebar:
         )
         st.rerun()
 
-    if st.button("🎲 Regenerate world", use_container_width=True):
+    if st.button("Regenerate world", width="stretch"):
         api.request("POST", "/grid")
         st.rerun()
 
@@ -104,8 +106,8 @@ with st.sidebar:
         st.rerun()
 
     if st.button(
-        "🧠 Refresh prediction",
-        use_container_width=True,
+        "Refresh prediction",
+        width="stretch",
         disabled=(cfg.congestion_mode == "off"),
     ):
         api.request("POST", "/predict")
@@ -115,11 +117,11 @@ with st.sidebar:
     st.markdown(f"**Agents ({len(api.agents)})**")
     a1, a2 = st.columns(2)
     with a1:
-        if st.button("🎲 shuffle", use_container_width=True):
+        if st.button("Shuffle", width="stretch"):
             api.request("POST", "/agents/shuffle", {"count": len(api.agents)})
             st.rerun()
     with a2:
-        if st.button("➕ add", use_container_width=True):
+        if st.button("Add", width="stretch"):
             api.request("POST", "/agents")
             st.rerun()
 
@@ -130,8 +132,8 @@ with st.sidebar:
                 f"<div style='font-size:12px;line-height:1.4'>"
                 f"<span style='color:{a.color};font-size:14px'>●</span> "
                 f"<code>{a.id}</code> "
-                f"<span style='color:#94a3b8'>({a.start.x},{a.start.y})→({a.goal.x},{a.goal.y})</span> "
-                f"<span style='color:#fbbf24'>★{a.priority}</span>"
+                f"<span style='color:#59636e'>({a.start.x},{a.start.y})→({a.goal.x},{a.goal.y})</span> "
+                f"<span style='color:#59636e'>★{a.priority}</span>"
                 f"</div>",
                 unsafe_allow_html=True,
             )
@@ -139,7 +141,7 @@ with st.sidebar:
             for col, prio in zip((p1, p2, p3), (1, 2, 3)):
                 with col:
                     label = f"**{prio}**" if a.priority == prio else f"{prio}"
-                    if st.button(label, key=f"prio_{a.id}_{prio}", use_container_width=True):
+                    if st.button(label, key=f"prio_{a.id}_{prio}", width="stretch"):
                         api.request("PUT", f"/agents/{a.id}", {"priority": prio})
                         st.rerun()
         with row_r:
@@ -149,7 +151,7 @@ with st.sidebar:
 
 
 # ===================== Header & metrics =====================
-st.markdown("## CBS Multi-Agent Pathfinder")
+st.markdown("## Multi-agent path planner")
 st.caption(
     f"grid {cfg.cols}×{cfg.rows}  ·  {len(api.agents)} agents  ·  "
     f"congestion: {cfg.congestion_mode}"
@@ -173,86 +175,16 @@ for col, (label, val) in zip(mc, metric_specs):
 left, right = st.columns([2, 1])
 
 with left:
-    fig, ax = plt.subplots(figsize=(11, 7), facecolor="#070a10")
-    ax.set_facecolor("#0b0f17")
-    rows_n, cols_n = api.grid.rows, api.grid.cols
-
-    # Heatmap
-    if cfg.congestion_mode != "off":
-        heat = np.array(api.congestion.base).reshape(rows_n, cols_n)
-        ax.imshow(
-            heat, cmap="plasma", alpha=0.45,
-            extent=(-0.5, cols_n - 0.5, rows_n - 0.5, -0.5),
-            vmin=0, vmax=1, interpolation="bilinear",
-        )
-
-    # Grid lines
-    for x in range(cols_n + 1):
-        ax.axvline(x - 0.5, color="white", alpha=0.05, lw=0.5)
-    for y in range(rows_n + 1):
-        ax.axhline(y - 0.5, color="white", alpha=0.05, lw=0.5)
-
-    # Obstacles
-    for k in api.grid.obstacles:
-        sx, sy = map(int, k.split(","))
-        ax.add_patch(Rectangle(
-            (sx - 0.45, sy - 0.45), 0.9, 0.9,
-            facecolor="#ffffff14", edgecolor="#ffffff26", lw=0.7,
-        ))
-
-    # Paths
-    if api.solution:
-        for a in api.agents:
-            p = api.solution.get(a.id)
-            if p and len(p) > 1:
-                xs = [c.x for c in p]
-                ys = [c.y for c in p]
-                ax.plot(xs, ys, color=a.color, alpha=0.55, lw=2.2,
-                        ls="--", solid_capstyle="round")
-
-    # Starts (rings) and goals (diamonds)
-    for a in api.agents:
-        ax.add_patch(Circle(
-            (a.start.x, a.start.y), 0.32, fill=False, edgecolor=a.color, lw=2,
-        ))
-        gs = 0.34
-        ax.add_patch(Polygon(
-            [(a.goal.x, a.goal.y - gs), (a.goal.x + gs, a.goal.y),
-             (a.goal.x, a.goal.y + gs), (a.goal.x - gs, a.goal.y)],
-            closed=True, facecolor=a.color + "33", edgecolor=a.color, lw=1.5,
-        ))
-
-    # Agent positions at current tick
-    for a in api.agents:
-        if api.solution and api.solution.get(a.id):
-            p = api.solution[a.id]
-            t = min(api.tick, len(p) - 1)
-            pos = p[t]
-        else:
-            pos = a.start
-        ax.add_patch(Circle(
-            (pos.x, pos.y), 0.36, facecolor=a.color, edgecolor="black", lw=1,
-        ))
-        ax.text(pos.x, pos.y, a.id, ha="center", va="center", fontsize=8,
-                fontweight="bold", color="#0b0f17", family="monospace")
-
-    ax.set_xlim(-0.7, cols_n - 0.3)
-    ax.set_ylim(rows_n - 0.3, -0.7)
-    ax.set_aspect("equal")
-    ax.set_xticks([])
-    ax.set_yticks([])
-    for spine in ax.spines.values():
-        spine.set_color("#1f2937")
-
-    ax.text(
-        0.01, 0.98, f"t = {api.tick}{'' if api.solution else '  ·  no plan'}",
-        transform=ax.transAxes, va="top", color="white",
-        fontsize=10, family="monospace",
-        bbox=dict(boxstyle="round,pad=0.4", fc="#00000066", ec="#ffffff20"),
-    )
-
-    st.pyplot(fig, use_container_width=True)
+    fig = draw_scene(api)
+    st.pyplot(fig, width="stretch")
     plt.close(fig)
+    if api.solution:
+        status = ""
+    elif api.last_result is None:
+        status = "  ·  no plan yet: press Solve"
+    else:
+        status = "  ·  no plan found within the solver's limits (try Shuffle)"
+    st.caption(f"t = {api.tick}{status}")
 
 
 with right:
@@ -260,18 +192,18 @@ with right:
 
     with tab_logs:
         colors = {
-            "info": "#94a3b8", "conflict": "#f43f5e", "constraint": "#fbbf24",
-            "solve": "#34d399", "ml": "#e879f9", "warn": "#fb923c",
+            "info": "#59636e", "conflict": "#b42318", "constraint": "#9a6700",
+            "solve": "#1a7f37", "ml": "#6f42c1", "warn": "#bc4c00",
         }
         rows_html = []
         for entry in reversed(api.logs[-200:]):
             ts = time.strftime("%H:%M:%S", time.localtime(entry.time / 1000))
-            color = colors.get(entry.level, "#cbd5e1")
+            color = colors.get(entry.level, "#59636e")
             rows_html.append(
-                f"<div><span style='color:#64748b'>{ts}</span> "
+                f"<div><span style='color:#8c959f'>{ts}</span> "
                 f"<span style='color:{color};font-weight:600'>"
                 f"[{entry.level.upper()}]</span> "
-                f"<span style='color:#e2e8f0'>{entry.message}</span></div>"
+                f"<span style='color:#1f2328'>{entry.message}</span></div>"
             )
         st.markdown(
             "<div style='max-height:520px;overflow-y:auto;font-family:monospace;"
@@ -286,15 +218,15 @@ with right:
             for n in tree:
                 children_map.setdefault(n.parent_id, []).append(n)
             status_color = {
-                "open": "#38bdf8", "expanded": "#e2e8f0",
-                "goal": "#34d399", "pruned": "#64748b",
+                "open": "#0969da", "expanded": "#1f2328",
+                "goal": "#1a7f37", "pruned": "#8c959f",
             }
 
             def render(node_id: int, depth: int) -> str:
                 node = next((n for n in tree if n.id == node_id), None)
                 if not node:
                     return ""
-                color = status_color.get(node.status, "#e2e8f0")
+                color = status_color.get(node.status, "#1f2328")
                 desc = "root"
                 if node.added_constraint:
                     ac = node.added_constraint
@@ -326,21 +258,21 @@ with right:
 
     with tab_api:
         method_colors = {
-            "GET": "#38bdf8", "POST": "#34d399",
-            "PUT": "#fbbf24", "DELETE": "#f43f5e",
+            "GET": "#0969da", "POST": "#1a7f37",
+            "PUT": "#9a6700", "DELETE": "#b42318",
         }
         rows_html = []
         for c in reversed(api.api_calls[-150:]):
             ts = time.strftime("%H:%M:%S", time.localtime(c.at / 1000))
-            mcolor = method_colors.get(c.method, "#cbd5e1")
-            scolor = "#f43f5e" if c.status >= 400 else "#34d399"
+            mcolor = method_colors.get(c.method, "#59636e")
+            scolor = "#b42318" if c.status >= 400 else "#1a7f37"
             rows_html.append(
-                f"<div><span style='color:#64748b'>{ts}</span> "
+                f"<div><span style='color:#8c959f'>{ts}</span> "
                 f"<span style='color:{mcolor};font-weight:600;display:inline-block;"
                 f"width:48px'>{c.method}</span> "
-                f"<span style='color:#e2e8f0'>{c.path}</span> "
+                f"<span style='color:#1f2328'>{c.path}</span> "
                 f"<span style='color:{scolor}'>{c.status}</span> "
-                f"<span style='color:#94a3b8'>{c.duration_ms:.1f}ms</span></div>"
+                f"<span style='color:#59636e'>{c.duration_ms:.1f}ms</span></div>"
             )
         st.markdown(
             "<div style='max-height:520px;overflow-y:auto;font-family:monospace;"

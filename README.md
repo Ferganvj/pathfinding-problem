@@ -4,7 +4,7 @@ Plans collision-free paths for several robots on a shared grid. Each robot has i
 
 ![Six robots following CBS paths on a 22×16 grid](docs/cbs-demo.gif)
 
-*Six robots on a 22×16 grid with obstacles. CBS found and resolved 6 conflicts between their first-pass paths. The coloured background is the congestion field the planner steers around. Dashed lines are the planned paths, rings are starts and diamonds are goals.*
+*Six robots on a 22×16 grid with obstacles. Planned on their own, their paths would collide. CBS found and resolved 8 of these conflicts to produce the routes shown. Solid lines are the routes still ahead, faded lines the routes already travelled.*
 
 ## How to run
 
@@ -34,6 +34,15 @@ python demo.py
 ```
 
 This prints the agents, the solve metrics (cost, constraint-tree nodes, conflicts, makespan) and the first few steps of each path.
+
+To run the tests:
+
+```bash
+pip install -r requirements-dev.txt
+python -m pytest tests
+```
+
+The tests check, using their own collision checker, that solved plans never put two robots in the same cell or swap them through each other. They also check that A* respects each kind of constraint and that an impossible swap is reported as having no plan.
 
 ### v1: original A* version (pygame)
 
@@ -94,8 +103,11 @@ v2-cbs-robot/
     congestion.py     synthetic congestion field
     grid.py           grid, obstacles, neighbours
     api.py            in-memory REST-style API used by the UI
+    render.py         draws the grid (shared by the app and the GIF script)
   app.py              Streamlit UI
   demo.py             headless example
+  tests/              pytest suite for CBS and A*
+  scripts/            record_demo.py: re-records the README GIF
 ```
 
 ## Known limitations
@@ -103,6 +115,7 @@ v2-cbs-robot/
 - **The solver can give up.** CBS stops after 240 constraint-tree nodes or 3.5 seconds, and A* stops at a time horizon of `max(60, rows × cols)` steps. If no conflict-free set is found within those limits, the app reports "no plan" and the agents stay at their starts. This happens mostly with many agents on dense obstacle maps.
 - **No optimality claim when congestion is on.** A* minimises path length plus the congestion penalty, but CBS ranks nodes by path length only. With congestion off, this is standard CBS on sum-of-costs.
 - **The congestion "prediction" is synthetic.** It is a set of drifting Gaussian hotspots whose future positions are computed from a formula, not a learned model.
+- **Random placement doesn't check reachability.** Shuffling agents can put a goal somewhere its robot can't reach. A* then searches until it gives up, and the app reports no plan. Shuffle again to get a new layout.
 - **Agent priority has no effect on the result.** It only changes the order in which agents get their first independent plans.
 
 ## Background
