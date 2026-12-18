@@ -69,7 +69,7 @@ def find_first_conflict(sol: Solution, agents: List[Agent]) -> Optional[Conflict
                     return VertexConflict(a=ids[i], b=ids[j], cell=ai, time=t)
                 ai2 = _cell_at(pi, t + 1)
                 aj2 = _cell_at(pj, t + 1)
-                if ai2 and aj2 and eq_cell(ai, aj2) and eq_cell(aj, ai2) and not eq_cell(ai, aj2):
+                if ai2 and aj2 and eq_cell(ai, aj2) and eq_cell(aj, ai2) and not eq_cell(ai, ai2):
                     return EdgeConflict(a=ids[i], b=ids[j], from_cell=ai, to_cell=ai2, time=t)
     return None
 
