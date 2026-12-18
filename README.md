@@ -61,7 +61,9 @@ python main.py
 | Space | Plan and move |
 | R | Reset |
 
-![v1: three agents planning around obstacles to one target](docs/v1-astar.png)
+![v1: walls drawn, three robots added, target set, then the robots plan and move](docs/v1-demo.gif)
+
+*Walls are drawn with middle-click, robots added with left-click and the target set with right-click. Space plans the routes (red dots) and the robots set off. All three end on the shared target.*
 
 In v1, each agent plans its own A* route to a shared target. v2 builds on this by having the agents coordinate so their paths never collide.
 
