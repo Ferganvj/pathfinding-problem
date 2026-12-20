@@ -1,34 +1,38 @@
 """Benchmark the v3 planner against v2's on the same layouts.
 
-For each suite, every layout is solved by both planners with the same time
-budget. Reported per planner:
-- solved: share of layouts solved within the budget (by measured wall time)
-- p50 / p95 / p99: solve time over all layouts, failures included
-- worst overrun: how far past the budget the planner ran before returning
-- v2 deadlocks: v2 plans whose dependency graph has a cycle (a rotation)
+Planners compared, all with the same time budget:
+- v2:        v2's CBS, node cap lifted and congestion off, so only time limits it.
+             Its A* can't be interrupted, so it may overrun the budget.
+- v3 basic:  v3 with the M1 part 2 speed-ups switched off (as in part 1).
+- v3:        v3 with cardinal-conflict priority, target reasoning and tie-breaking.
 
-v2 runs with its node cap lifted, so only the time budget limits it. Its A*
-can't be interrupted, so it may overrun. Congestion is off for v2.
+Per row: share solved within the budget (by measured wall time), p95 solve time
+over all layouts (failures included), and notes: whether plan costs match v2's,
+v2 plans that contain a rotation (an executor would deadlock), and collisions.
+
+Suites: random layouts from v2's map generator, and, if downloaded with
+scripts/fetch_movingai.py, maps from the MovingAI MAPF benchmark (Stern et al.
+2019): the first k start/goal pairs of each "random" scenario file.
 
 Usage (from v3-live-replanning/):
-    python scripts/benchmark.py                 # 30 layouts per row, 100 ms
-    python scripts/benchmark.py --seeds 10 --budget-ms 200
+    python scripts/benchmark.py                       # both suites, 100 ms
+    python scripts/benchmark.py --suite movingai --budget-ms 1000
 """
 from __future__ import annotations
 
 import argparse
 import random
-import statistics
 import sys
 import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 V3 = HERE.parent
+DATA = V3 / "data" / "movingai"
 sys.path.insert(0, str(V3))
 sys.path.append(str(V3.parent / "v2-cbs-robot"))  # after v3, so v3's tests package wins
 
-from planner import Agent, make_grid, solve  # noqa: E402
+from planner import Agent, Grid, make_grid, solve  # noqa: E402
 from tests.checks import action_dependency_graph_has_cycle, collisions  # noqa: E402
 
 from cbs_sim import cbs as v2_cbs  # noqa: E402
@@ -36,28 +40,63 @@ from cbs_sim.grid import Grid as V2Grid  # noqa: E402
 from cbs_sim.types import Agent as V2Agent, Cell as V2Cell  # noqa: E402
 
 # (name, rows, cols, density, robots)
-SUITES = [
-    ("v2 map 22×16, 10% walls", 16, 22, 0.10, 8),
-    ("v2 map 22×16, 20% walls", 16, 22, 0.20, 8),
-    ("v2 map 22×16, 30% walls", 16, 22, 0.30, 8),
+RANDOM_SUITES = [
+    ("22×16, 10% walls", 16, 22, 0.10, 8),
+    ("22×16, 20% walls", 16, 22, 0.20, 8),
+    ("22×16, 30% walls", 16, 22, 0.30, 8),
     ("tabletop 12×8, 10% walls", 8, 12, 0.10, 6),
     ("tabletop 12×8, 10% walls", 8, 12, 0.10, 8),
     ("tabletop 12×8, 20% walls", 8, 12, 0.20, 6),
     ("tabletop 12×8, 20% walls", 8, 12, 0.20, 8),
 ]
 
+# (map name, robot counts)
+MOVINGAI_SUITES = [
+    ("empty-16-16", (8, 16, 24)),
+    ("random-32-32-10", (8, 16, 24)),
+    ("random-32-32-20", (8, 16)),
+    ("room-32-32-4", (8, 16)),
+]
 
-def layout(rows, cols, density, robots, seed):
+PLANNERS = ("v2", "v3 basic", "v3")
+
+
+# --- layouts ----------------------------------------------------------------------
+
+def random_layout(rows, cols, density, robots, seed):
     grid = make_grid(rows, cols, density, seed)
     rng = random.Random(seed * 7919 + robots)
     cells = rng.sample(grid.free_cells(), 2 * robots)
-    agents = [Agent(f"A{i + 1}", cells[i], cells[robots + i]) for i in range(robots)]
+    return grid, [Agent(f"A{i + 1}", cells[i], cells[robots + i]) for i in range(robots)]
+
+
+def load_map(name):
+    lines = (DATA / f"{name}.map").read_text().splitlines()
+    height = int(lines[1].split()[1])
+    width = int(lines[2].split()[1])
+    rows = lines[4:4 + height]
+    blocked = {(x, y) for y, row in enumerate(rows) for x, ch in enumerate(row) if ch not in ".GS"}
+    return Grid(height, width, blocked)
+
+
+def movingai_layout(name, robots, scen):
+    grid = load_map(name)
+    lines = (DATA / f"{name}-random-{scen}.scen").read_text().splitlines()[1:]
+    agents = []
+    for i, line in enumerate(lines[:robots]):
+        f = line.split("\t")
+        agents.append(Agent(f"A{i + 1}", (int(f[4]), int(f[5])), (int(f[6]), int(f[7]))))
     return grid, agents
 
 
-def run_v3(grid, agents, budget_s):
+# --- planners ---------------------------------------------------------------------
+
+def run(planner, grid, agents, budget_s):
+    if planner == "v2":
+        return run_v2(grid, agents, budget_s)
+    basic = planner == "v3 basic"
     t0 = time.perf_counter()
-    r = solve(grid, agents, budget_s)
+    r = solve(grid, agents, budget_s, prioritize=not basic, targets=not basic, tiebreak=not basic)
     ms = (time.perf_counter() - t0) * 1000
     return ms, (r.paths if r.status == "solved" else None), r.cost
 
@@ -76,65 +115,78 @@ def run_v2(grid, agents, budget_s):
     return ms, paths, int(r.total_cost)
 
 
+# --- reporting --------------------------------------------------------------------
+
 def pct(values, q):
     values = sorted(values)
     return values[min(len(values) - 1, int(round(q / 100 * (len(values) - 1))))]
 
 
+def bench_row(label, robots, layouts, budget_ms, totals):
+    budget_s = budget_ms / 1000
+    solved = {p: {} for p in PLANNERS}
+    times = {p: [] for p in PLANNERS}
+    v2_rotations = bad = 0
+    for key, (grid, agents) in layouts:
+        for p in PLANNERS:
+            ms, paths, cost = run(p, grid, agents, budget_s)
+            times[p].append(ms)
+            if paths is not None and collisions(paths):
+                bad += 1
+            if paths is not None and ms <= budget_ms:
+                solved[p][key] = cost
+            if p == "v2" and paths is not None and action_dependency_graph_has_cycle(paths):
+                v2_rotations += 1
+    n = len(layouts)
+    for p in PLANNERS:
+        totals[p][0] += len(solved[p])
+        totals[p][1] += n
+    both = [k for k in solved["v2"] if k in solved["v3"]]
+    same = sum(solved["v2"][k] == solved["v3"][k] for k in both)
+    notes = [f"cost = v2 on {same}/{len(both)}"]
+    if v2_rotations:
+        notes.append(f"{v2_rotations} v2 plan(s) with a rotation")
+    if bad:
+        notes.append(f"{bad} plan(s) with collisions!")
+    solved_txt = " / ".join(f"{len(solved[p])}/{n}" for p in PLANNERS)
+    p95_txt = " / ".join(f"{pct(times[p], 95):.0f}" for p in PLANNERS)
+    worst = max(0.0, max(times["v3"]) - budget_ms)
+    print(f"| {label} | {robots} | {solved_txt} | {p95_txt} | {worst:.0f} | {'; '.join(notes)} |")
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--seeds", type=int, default=30)
+    ap.add_argument("--seeds", type=int, default=30, help="random layouts per row")
+    ap.add_argument("--scenarios", type=int, default=10, help="MovingAI scenario files per row (max 25)")
     ap.add_argument("--budget-ms", type=float, default=100)
+    ap.add_argument("--suite", choices=("all", "random", "movingai"), default="all")
     args = ap.parse_args()
-    budget_s = args.budget_ms / 1000
 
-    print(f"Budget {args.budget_ms:.0f} ms, {args.seeds} layouts per row.\n")
-    print("| Layouts | Robots | Planner | Solved | p50 ms | p95 ms | p99 ms | Worst overrun ms | Notes |")
-    print("|---|---|---|---|---|---|---|---|---|")
-    totals = {"v2": [0, 0], "v3": [0, 0]}
-    for name, rows, cols, density, robots in SUITES:
-        rows_out = {}
-        costs_equal = costs_v3_higher = both = v2_cycles = bad = 0
-        for planner, fn in (("v2", run_v2), ("v3", run_v3)):
-            times, solved = [], 0
-            for seed in range(1, args.seeds + 1):
-                grid, agents = layout(rows, cols, density, robots, seed)
-                ms, paths, cost = fn(grid, agents, budget_s)
-                times.append(ms)
-                ok = paths is not None and ms <= args.budget_ms * 1.0
-                if paths is not None and collisions(paths):
-                    bad += 1
-                if ok:
-                    solved += 1
-                rows_out.setdefault(seed, {})[planner] = (paths if ok else None, cost)
-                if planner == "v2" and paths is not None and action_dependency_graph_has_cycle(paths):
-                    v2_cycles += 1
-            totals[planner][0] += solved
-            totals[planner][1] += args.seeds
-            rows_out[planner] = (solved, times)
-        for seed in range(1, args.seeds + 1):
-            (p2, c2), (p3, c3) = rows_out[seed]["v2"], rows_out[seed]["v3"]
-            if p2 is not None and p3 is not None:
-                both += 1
-                costs_equal += c2 == c3
-                costs_v3_higher += c3 > c2
-        for planner in ("v2", "v3"):
-            solved, times = rows_out[planner]
-            note = ""
-            if planner == "v2" and v2_cycles:
-                note = f"{v2_cycles} plan(s) would deadlock"
-            if planner == "v3":
-                note = f"cost same as v2 on {costs_equal}/{both} solved by both"
-                if costs_v3_higher:
-                    note += f", higher on {costs_v3_higher} (rotation-free)"
-            if bad:
-                note += f"; {bad} plan(s) with collisions!"
-            overrun = max(0.0, max(times) - args.budget_ms)
-            print(f"| {name} | {robots} | {planner} | {solved}/{args.seeds} | {pct(times, 50):.0f} | "
-                  f"{pct(times, 95):.0f} | {pct(times, 99):.0f} | {overrun:.0f} | {note} |")
-    print()
-    for planner, (s, n) in totals.items():
-        print(f"{planner}: solved {s}/{n} ({100 * s / n:.0f}%) within {args.budget_ms:.0f} ms")
+    totals = {p: [0, 0] for p in PLANNERS}
+    header = ("| Layouts | Robots | Solved: v2 / v3 basic / v3 | p95 ms: v2 / v3 basic / v3 "
+              "| v3 worst overrun ms | Notes |\n|---|---|---|---|---|---|")
+    print(f"Budget {args.budget_ms:.0f} ms.\n")
+
+    if args.suite in ("all", "random"):
+        print(f"Random layouts ({args.seeds} per row):\n\n{header}")
+        for name, rows, cols, density, robots in RANDOM_SUITES:
+            layouts = [(s, random_layout(rows, cols, density, robots, s)) for s in range(1, args.seeds + 1)]
+            bench_row(name, robots, layouts, args.budget_ms, totals)
+        print()
+
+    if args.suite in ("all", "movingai"):
+        if not (DATA / "empty-16-16.map").exists():
+            print("MovingAI maps not found: run scripts/fetch_movingai.py first.\n")
+        else:
+            print(f"MovingAI maps ({args.scenarios} random scenarios per row):\n\n{header}")
+            for name, counts in MOVINGAI_SUITES:
+                for k in counts:
+                    layouts = [(s, movingai_layout(name, k, s)) for s in range(1, args.scenarios + 1)]
+                    bench_row(name, k, layouts, args.budget_ms, totals)
+            print()
+
+    for p, (s, n) in totals.items():
+        print(f"{p}: solved {s}/{n} ({100 * s / n:.0f}%) within {args.budget_ms:.0f} ms")
 
 
 if __name__ == "__main__":

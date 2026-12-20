@@ -2,6 +2,8 @@
 
 Conflicts:
 - vertex: two robots in one cell at the same time.
+- target: a vertex conflict where one robot is already parked on its goal for
+  good, and another passes through that cell later.
 - cycle: in one step, robots move in a closed loop, each into the cell the next
   one is leaving. Two robots swapping cells is the shortest such loop. Longer
   loops ("rotations", e.g. four robots circling a 2x2 block) are legal for plain
@@ -9,19 +11,28 @@ Conflicts:
   v3 treats them as conflicts too. Following a robot into the cell it is leaving,
   without closing a loop, stays allowed.
 
-Branching on a cycle of n robots makes n children; child i forbids robot i's
-move in that step. Any plan without this cycle breaks at least one of the moves,
-so it lies in some child, and the search stays complete.
+Branching keeps the search complete: every valid plan lies in at least one child.
+- vertex: one robot or the other may not be in the cell at that time.
+- target (Li et al. 2020): either the parked robot arrives later than t, or the
+  other robot never enters that cell from t on.
+- cycle of n robots: n children; child i forbids robot i's move in that step.
+
+Speed-ups (M1 part 2), each can be switched off for comparisons:
+- `prioritize`: split on cardinal conflicts first (Boyarski et al. 2015), found
+  with MDDs; then semi-cardinal, then the rest.
+- `targets`: target reasoning as above.
+- `tiebreak`: among nodes of equal cost, expand the one with fewer conflicts.
 """
 from __future__ import annotations
 
 import heapq
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Dict, FrozenSet, List, Optional, Sequence, Tuple
 
 from .astar import space_time_astar
 from .grid import Cell, Grid, distances_to
+from .mdd import build_mdd, forced_at
 
 Path = List[Cell]
 
@@ -35,10 +46,27 @@ class Agent:
 
 @dataclass(frozen=True)
 class Conflict:
-    kind: str                       # "vertex" | "cycle"
-    agents: Tuple[str, ...]
+    kind: str                       # "vertex" | "target" | "cycle"
+    agents: Tuple[str, ...]         # target: (mover, parked)
     time: int
-    cell: Optional[Cell] = None     # vertex conflicts only
+    cell: Optional[Cell] = None     # vertex and target conflicts
+
+
+@dataclass(frozen=True)
+class AgentConstraints:
+    vertex: FrozenSet[Tuple[Cell, int]] = frozenset()
+    edge: FrozenSet[Tuple[Cell, Cell, int]] = frozenset()
+    avoid_from: Tuple[Tuple[Cell, int], ...] = ()
+    min_arrival: int = 0
+
+    def avoid_map(self) -> Dict[Cell, int]:
+        m: Dict[Cell, int] = {}
+        for c, t in self.avoid_from:
+            m[c] = min(t, m.get(c, t))
+        return m
+
+
+NO_CONSTRAINTS = AgentConstraints()
 
 
 @dataclass
@@ -66,17 +94,22 @@ def arrival_time(path: Path) -> int:
     return last
 
 
-def find_conflict(paths: Dict[str, Path], ids: Sequence[str] | None = None) -> Optional[Conflict]:
-    """First conflict in time order, or None."""
+# --- conflict detection ---------------------------------------------------------
+
+def find_all_conflicts(paths: Dict[str, Path], ids: Sequence[str] | None = None,
+                       rotations: bool = True, goals: Dict[str, Cell] | None = None) -> List[Conflict]:
+    """All conflicts, in time order. With `goals`, vertex conflicts with a parked robot become target conflicts."""
     ids = list(ids if ids is not None else paths)
     horizon = max(len(p) for p in paths.values())
+    found: List[Conflict] = []
     for t in range(horizon):
-        occupant: Dict[Cell, str] = {}
+        occupants: Dict[Cell, List[str]] = {}
         for a in ids:
-            c = at(paths[a], t)
-            if c in occupant:
-                return Conflict("vertex", (occupant[c], a), t, c)
-            occupant[c] = a
+            occupants.setdefault(at(paths[a], t), []).append(a)
+        for cell, robots in occupants.items():
+            for i, a in enumerate(robots):
+                for b in robots[i + 1:]:
+                    found.append(_vertex_or_target(a, b, cell, t, paths, goals))
         if t + 1 >= horizon:
             break
         # successor[a] = b: a moves into the cell b is leaving in this step.
@@ -85,17 +118,32 @@ def find_conflict(paths: Dict[str, Path], ids: Sequence[str] | None = None) -> O
             nxt = at(paths[a], t + 1)
             if nxt == at(paths[a], t):
                 continue
-            b = occupant.get(nxt)
-            if b is not None and at(paths[b], t + 1) != nxt:
-                successor[a] = b
-        cycle = _first_cycle(successor, ids)
-        if cycle:
-            return Conflict("cycle", cycle, t)
-    return None
+            for b in occupants.get(nxt, ()):
+                if b != a and at(paths[b], t + 1) != nxt:
+                    successor[a] = b
+        for cycle in _cycles(successor, ids):
+            if rotations or len(cycle) == 2:
+                found.append(Conflict("cycle", cycle, t))
+    return found
 
 
-def _first_cycle(successor: Dict[str, str], ids: Sequence[str]) -> Optional[Tuple[str, ...]]:
+def find_conflict(paths: Dict[str, Path], ids: Sequence[str] | None = None) -> Optional[Conflict]:
+    """First conflict in time order, or None."""
+    conflicts = find_all_conflicts(paths, ids)
+    return conflicts[0] if conflicts else None
+
+
+def _vertex_or_target(a, b, cell, t, paths, goals) -> Conflict:
+    if goals is not None:
+        for mover, parked in ((a, b), (b, a)):
+            if goals[parked] == cell and t >= len(paths[parked]) - 1:
+                return Conflict("target", (mover, parked), t, cell)
+    return Conflict("vertex", (a, b), t, cell)
+
+
+def _cycles(successor: Dict[str, str], ids: Sequence[str]) -> List[Tuple[str, ...]]:
     done = set()
+    cycles = []
     for a in ids:
         walk: List[str] = []
         pos: Dict[str, int] = {}
@@ -105,25 +153,31 @@ def _first_cycle(successor: Dict[str, str], ids: Sequence[str]) -> Optional[Tupl
             walk.append(cur)
             cur = successor.get(cur)
         if cur is not None and cur in pos:
-            return tuple(walk[pos[cur]:])
+            cycles.append(tuple(walk[pos[cur]:]))
         done.update(walk)
-    return None
+    return cycles
 
+
+# --- search ---------------------------------------------------------------------
 
 @dataclass(order=True)
 class _Node:
     cost: int
+    n_conflicts: int
     order: int
     paths: Dict[str, Path] = field(compare=False)
-    # per robot: (vertex constraints, edge constraints)
-    constraints: Dict[str, Tuple[FrozenSet, FrozenSet]] = field(compare=False)
+    constraints: Dict[str, AgentConstraints] = field(compare=False)
+    conflicts: List[Conflict] = field(compare=False)
+    mdds: Dict[str, list] = field(compare=False, default_factory=dict)
 
 
-def solve(grid: Grid, agents: Sequence[Agent], time_limit_s: float, forbid_rotations: bool = True) -> PlanResult:
+def solve(grid: Grid, agents: Sequence[Agent], time_limit_s: float, forbid_rotations: bool = True,
+          prioritize: bool = True, targets: bool = True, tiebreak: bool = True) -> PlanResult:
     """Plan collision-free paths for all robots, or report why not, within the time limit.
 
     `forbid_rotations=False` reproduces plain CBS (only swaps count as cycle
-    conflicts); it exists for tests and comparisons.
+    conflicts). The other switches turn the M1 part 2 speed-ups off; both exist
+    for tests and comparisons.
     """
     t0 = time.monotonic()
     deadline = t0 + time_limit_s
@@ -141,8 +195,11 @@ def solve(grid: Grid, agents: Sequence[Agent], time_limit_s: float, forbid_rotat
 
     ids = [a.id for a in agents]
     by_id = {a.id: a for a in agents}
+    goals = {a.id: a.goal for a in agents} if targets else None
     dists = {a.id: distances_to(grid, a.goal) for a in agents}
-    empty = (frozenset(), frozenset())
+
+    def conflicts_of(paths):
+        return find_all_conflicts(paths, ids, rotations=forbid_rotations, goals=goals)
 
     root_paths: Dict[str, Path] = {}
     for a in agents:
@@ -153,7 +210,9 @@ def solve(grid: Grid, agents: Sequence[Agent], time_limit_s: float, forbid_rotat
         root_paths[a.id] = r.path  # precheck guarantees a path exists
 
     order = 0
-    heap = [_Node(sum(arrival_time(p) for p in root_paths.values()), order, root_paths, {})]
+    root_conflicts = conflicts_of(root_paths)
+    heap = [_Node(sum(arrival_time(p) for p in root_paths.values()),
+                  len(root_conflicts) if tiebreak else 0, order, root_paths, {}, root_conflicts)]
     res.nodes_generated = 1
 
     while heap:
@@ -161,19 +220,21 @@ def solve(grid: Grid, agents: Sequence[Agent], time_limit_s: float, forbid_rotat
             return finish("timeout")
         node = heapq.heappop(heap)
         res.nodes_expanded += 1
-        conflict = _conflict(node.paths, ids, forbid_rotations)
-        if conflict is None:
+        if not node.conflicts:
             res.paths = node.paths
             res.cost = node.cost
             return finish("solved")
 
+        if prioritize:
+            conflict = _choose(node, by_id, dists, deadline)
+        else:
+            conflict = node.conflicts[0]
         res.conflicts_resolved += 1
-        for agent_id, vertex_add, edge_add in _branches(conflict, node.paths):
-            vertex, edge = node.constraints.get(agent_id, empty)
-            vertex = vertex | vertex_add
-            edge = edge | edge_add
+
+        for agent_id, cons in _branches(conflict, node):
             a = by_id[agent_id]
-            r = space_time_astar(a.start, a.goal, dists[agent_id], vertex, edge, deadline)
+            r = space_time_astar(a.start, a.goal, dists[agent_id], cons.vertex, cons.edge, deadline,
+                                 cons.avoid_map(), cons.min_arrival)
             res.low_level_expansions += r.expansions
             if r.status == "timeout":
                 return finish("timeout")
@@ -182,50 +243,80 @@ def solve(grid: Grid, agents: Sequence[Agent], time_limit_s: float, forbid_rotat
             paths = dict(node.paths)
             paths[agent_id] = r.path
             constraints = dict(node.constraints)
-            constraints[agent_id] = (vertex, edge)
+            constraints[agent_id] = cons
+            mdds = {k: v for k, v in node.mdds.items() if k != agent_id}
+            conflicts = conflicts_of(paths)
             order += 1
             cost = node.cost - arrival_time(node.paths[agent_id]) + arrival_time(r.path)
-            heapq.heappush(heap, _Node(cost, order, paths, constraints))
+            heapq.heappush(heap, _Node(cost, len(conflicts) if tiebreak else 0, order,
+                                       paths, constraints, conflicts, mdds))
             res.nodes_generated += 1
 
     return finish("no_solution", "every branch of the search was ruled out")
 
 
-def _conflict(paths, ids, forbid_rotations):
-    c = find_conflict(paths, ids)
-    if c is not None and c.kind == "cycle" and len(c.agents) > 2 and not forbid_rotations:
-        # Plain CBS: rotations are allowed. Look for other conflicts by ignoring them.
-        return _first_non_rotation_conflict(paths, ids)
-    return c
+def _mdd(node: _Node, agent_id: str, by_id, dists):
+    levels = node.mdds.get(agent_id)
+    if levels is None:
+        a = by_id[agent_id]
+        c = node.constraints.get(agent_id, NO_CONSTRAINTS)
+        levels = build_mdd(a.start, a.goal, len(node.paths[agent_id]) - 1, dists[agent_id],
+                           c.vertex, c.edge, c.avoid_map())
+        node.mdds[agent_id] = levels
+    return levels
 
 
-def _first_non_rotation_conflict(paths, ids):
-    """Slow path used only when rotations are allowed (tests and comparisons)."""
-    horizon = max(len(p) for p in paths.values())
-    for t in range(horizon):
-        occupant = {}
-        for a in ids:
-            c = at(paths[a], t)
-            if c in occupant:
-                return Conflict("vertex", (occupant[c], a), t, c)
-            occupant[c] = a
-        for i, a in enumerate(ids):
-            for b in ids[i + 1:]:
-                pa, pb = paths[a], paths[b]
-                if at(pa, t) != at(pa, t + 1) and at(pa, t) == at(pb, t + 1) and at(pb, t) == at(pa, t + 1):
-                    return Conflict("cycle", (a, b), t)
-    return None
+def _choose(node: _Node, by_id, dists, deadline: float) -> Conflict:
+    """Cardinal conflicts first, then semi-cardinal, then the rest; earliest first within each.
+
+    Building MDDs takes time, so this stops classifying at the deadline and
+    returns the best conflict found so far.
+    """
+    best, best_key = node.conflicts[0], None
+    for c in node.conflicts:
+        if best_key is not None and time.monotonic() > deadline:
+            break
+        forced = [_forced(node, c, i, by_id, dists) for i in range(len(c.agents))]
+        rank = 0 if all(forced) else 1 if any(forced) else 2
+        key = (rank, c.time)
+        if best_key is None or key < best_key:
+            best, best_key = c, key
+            if key == (0, node.conflicts[0].time):
+                break                          # can't do better than the earliest cardinal conflict
+    return best
 
 
-def _branches(conflict: Conflict, paths: Dict[str, Path]):
+def _forced(node, c: Conflict, i: int, by_id, dists) -> bool:
+    """Would every branch for this robot make its path longer?"""
+    agent_id = c.agents[i]
+    if c.kind == "target" and i == 1:
+        return True                            # the parked robot must arrive later: always longer
+    levels = _mdd(node, agent_id, by_id, dists)
+    t = c.time
+    if c.kind in ("vertex", "target"):
+        return forced_at(levels, c.cell, t)
+    path = node.paths[agent_id]
+    return forced_at(levels, at(path, t), t) and forced_at(levels, at(path, t + 1), t + 1)
+
+
+def _branches(conflict: Conflict, node: _Node):
     t = conflict.time
+    get = node.constraints.get
     if conflict.kind == "vertex":
         for a in conflict.agents:
-            yield a, frozenset({(conflict.cell, t)}), frozenset()
+            c = get(a, NO_CONSTRAINTS)
+            yield a, replace(c, vertex=c.vertex | {(conflict.cell, t)})
+    elif conflict.kind == "target":
+        mover, parked = conflict.agents
+        c = get(parked, NO_CONSTRAINTS)
+        yield parked, replace(c, min_arrival=max(c.min_arrival, t + 1))
+        c = get(mover, NO_CONSTRAINTS)
+        yield mover, replace(c, avoid_from=c.avoid_from + ((conflict.cell, t),))
     else:
         for a in conflict.agents:
-            move = (at(paths[a], t), at(paths[a], t + 1), t)
-            yield a, frozenset(), frozenset({move})
+            c = get(a, NO_CONSTRAINTS)
+            move = (at(node.paths[a], t), at(node.paths[a], t + 1), t)
+            yield a, replace(c, edge=c.edge | {move})
 
 
 def _precheck(grid: Grid, agents: Sequence[Agent]):

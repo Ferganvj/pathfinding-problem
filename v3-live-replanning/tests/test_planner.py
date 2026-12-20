@@ -197,3 +197,75 @@ def test_shared_goal_is_invalid():
     grid = Grid(rows=3, cols=3)
     agents = agents_from(((0, 0), (2, 2)), ((0, 2), (2, 2)))
     assert solve(grid, agents, time_limit_s=1).status == "invalid"
+
+
+# --- M1 part 2: target reasoning, MDDs, cardinal conflicts, tie-breaking ---------
+
+from planner.cbs import find_all_conflicts  # noqa: E402
+from planner.mdd import build_mdd  # noqa: E402
+
+
+def corridor_with_side_cell():
+    # Row y=0 is a corridor x=0..9; (5, 1) is a side cell under it.
+    blocked = {(x, 1) for x in range(10) if x != 5}
+    grid = Grid(rows=2, cols=10, blocked=blocked)
+    # B parks on (5, 0) at t=1; A has to pass through (5, 0) at t=5.
+    agents = [Agent("A", (0, 0), (9, 0)), Agent("B", (5, 1), (5, 0))]
+    return grid, agents
+
+
+def test_target_conflict_is_detected():
+    paths = {"A": [(x, 0) for x in range(10)], "B": [(5, 1), (5, 0)]}
+    conflicts = find_all_conflicts(paths, goals={"A": (9, 0), "B": (5, 0)})
+    assert [(c.kind, c.agents, c.time) for c in conflicts] == [("target", ("A", "B"), 5)]
+
+
+def test_target_reasoning_needs_fewer_nodes_for_the_same_cost():
+    grid, agents = corridor_with_side_cell()
+    plain = solve(grid, agents, 2, prioritize=False, targets=False, tiebreak=False)
+    smart = solve(grid, agents, 2, prioritize=False, targets=True, tiebreak=False)
+    assert_valid(plain, grid, agents)
+    assert_valid(smart, grid, agents)
+    assert plain.cost == smart.cost == 15     # A: 9 steps, B waits for A and arrives at 6
+    assert smart.nodes_expanded < plain.nodes_expanded
+
+
+def test_astar_min_arrival_means_a_real_move_onto_the_goal():
+    grid = Grid(rows=1, cols=3)
+    r = space_time_astar((0, 0), (0, 0), distances_to(grid, (0, 0)), min_arrival=3)
+    assert r.status == "found"
+    assert r.path[-1] == (0, 0) and r.path[-2] != (0, 0)   # arrived by moving, not by waiting
+    assert len(r.path) - 1 == 3
+
+
+def test_astar_avoid_from_blocks_a_cell_for_good():
+    grid = Grid(rows=1, cols=5)
+    d = distances_to(grid, (4, 0))
+    assert space_time_astar((0, 0), (4, 0), d, avoid_from={(2, 0): 3}).path == [(x, 0) for x in range(5)]
+    assert space_time_astar((0, 0), (4, 0), d, avoid_from={(2, 0): 1}).status == "no_path"
+
+
+def test_mdd_width_one_in_a_corridor_and_wider_in_the_open():
+    corridor = Grid(rows=1, cols=5)
+    levels = build_mdd((0, 0), (4, 0), 4, distances_to(corridor, (4, 0)), frozenset(), frozenset(), {})
+    assert all(len(level) == 1 for level in levels)
+    open_grid = Grid(rows=3, cols=3)
+    levels = build_mdd((0, 0), (2, 2), 4, distances_to(open_grid, (2, 2)), frozenset(), frozenset(), {})
+    assert [len(level) for level in levels] == [1, 2, 3, 2, 1]
+
+
+SWITCHES = [dict(prioritize=p, targets=t, tiebreak=b) for p in (False, True) for t in (False, True) for b in (False, True)]
+
+
+@pytest.mark.parametrize("seed", range(12))
+def test_speed_ups_never_change_the_optimal_cost(seed):
+    rng = random.Random(seed)
+    grid = make_grid(8, 12, 0.15, seed)
+    agents = random_agents(grid, 6, rng)
+    costs = set()
+    for sw in SWITCHES:
+        r = solve(grid, agents, 3, **sw)
+        if r.status == "solved":
+            assert_valid(r, grid, agents)
+            costs.add(r.cost)
+    assert len(costs) <= 1, f"different optimal costs: {costs}"
