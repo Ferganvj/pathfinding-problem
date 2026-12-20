@@ -64,7 +64,7 @@ The engine accepts a plan only if all of these hold. The validator checks them i
 ## Replanning rules
 
 - **Trigger:** a new blocked or unknown cell on a remaining route, or a robot or goal being moved. A freed cell triggers a low-priority replan.
-- **Commit cut (where a new plan starts):** follows Hönig et al. 2019, Algorithm 2. For each robot, the moves that will still be running when planning is expected to finish (sized from the measured p95 planning time) are committed, together with every move they depend on in the dependency graph. The robots' states after these committed moves are the new plan's start, with time aligned across robots. That way no dependency runs from the new plan back into the old one. A result that doesn't start at the cut is dropped, not patched.
+- **Commit cut (where a new plan starts):** follows Hönig et al. 2019, Algorithm 2. *As built in M2b:* one cut step K for all robots (the first step no robot has started, plus a horizon for planning time), which keeps old and new plan joined into one synchronous plan; if a committed move would enter a new wall, robots finish their current moves and the new plan starts from where they stopped. For each robot, the moves that will still be running when planning is expected to finish (sized from the measured p95 planning time) are committed, together with every move they depend on in the dependency graph. The robots' states after these committed moves are the new plan's start, with time aligned across robots. That way no dependency runs from the new plan back into the old one. A result that doesn't start at the cut is dropped, not patched.
 - **Temporary goals:** if a robot's goal is cut off, it stays in the problem with a temporary goal, chosen by rule: the nearest free cell that is not another robot's goal and not inside a narrow corridor. Robots without a real goal have the lowest priority, so others can push them aside.
 - **Reachable alone vs together:** each robot being able to reach its goal on its own doesn't mean all of them can do so at once. Two robots that must swap ends of a dead-end corridor are each "reachable", but the problem has no solution. The UI shows robots that can't reach their goals together, and goals must be distinct.
 - **Process and versions:**
@@ -89,6 +89,8 @@ The engine accepts a plan only if all of these hold. The validator checks them i
 - **Simulated delays:** in the simulator each robot gets a random speed factor and occasional stalls, so tests cover real-robot timing.
 
 ## Timing budget (from M4)
+
+*Found in M2b:* a full Python garbage collection over a large heap paused a process for about 150 ms. The real-time loop (M3 on) should call `gc.freeze()` after start-up and keep long-lived data small; the planner process is less exposed because its heap stays small.
 
 Set one end-to-end target from sense to act: camera exposure and transfer, perception, per-cell filtering (hysteresis adds delay too), planning, and sending the command. Obstacles are inflated by the robot's radius **plus** latency × robot speed, so a robot never relies on a map that is already out of date by the time it moves.
 

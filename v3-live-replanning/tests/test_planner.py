@@ -4,6 +4,7 @@ Ported from v2's planner tests (swap detection, corridor swap, passing lane,
 A* constraints, random scenarios, connected maps), plus new ones for the time
 limit, the rotation rule and the true-distance heuristic.
 """
+import gc
 import random
 import time
 
@@ -110,10 +111,17 @@ def test_solver_respects_its_time_limit(seed):
     grid = make_grid(8, 12, 0.2, seed)
     agents = random_agents(grid, 14, rng)
     limit = 0.05
-    t0 = time.monotonic()
+    # A full garbage collection over the heap that the earlier property tests leave
+    # behind takes ~150 ms; this test measures the solver's deadline, not that.
+    gc.collect()
+    gcs = []
+    cb = lambda phase, info: gcs.append((phase, info["generation"])) if phase == "start" else None
+    gc.callbacks.append(cb)
+    c0, t0 = time.process_time(), time.monotonic()
     result = solve(grid, agents, time_limit_s=limit)
-    elapsed = time.monotonic() - t0
-    assert elapsed < limit + 0.05, f"overran by {(elapsed - limit) * 1000:.0f} ms"
+    elapsed, cpu = time.monotonic() - t0, time.process_time() - c0
+    gc.callbacks.remove(cb)
+    assert elapsed < limit + 0.05, f"overran by {(elapsed - limit) * 1000:.0f} ms (cpu {cpu * 1000:.0f} ms, gc {gcs})"
     assert result.status in ("solved", "timeout", "no_solution")
     if result.status == "solved":
         assert_valid(result, grid, agents)

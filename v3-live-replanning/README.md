@@ -39,7 +39,20 @@ Each speed-up can be switched off (`solve(..., prioritize=False, targets=False, 
   - The random tests found two real bugs while this was built. Planned waits weren't counted as steps, so a robot with a wait in its plan never moved again. And the chain gave CBS no turn while LaCAM was still searching.
 - **Debug viewer:** `python scripts/view_record.py run.json` replays a record in a pygame window (`--png folder/` writes one image per tick instead).
 
-Next is M2b: the executor that lets robots run early or late without waiting for each other at every step, and the planner in its own process.
+**M2b is done:** timing, the executor and the planner process ([engine/live.py](engine/live.py)).
+
+- **Robots run at their own speeds.** `LiveEngine` gives each robot a number of ticks per move, and `delay()` stalls it. A moving robot occupies both cells until it arrives.
+- **Action Dependency Graph executor** (Hönig et al. 2019, [engine/executor.py](engine/executor.py)). A robot starts a move only once every robot that leaves that cell earlier in the plan has left it. Robots running early or late keep the plan's order without replanning: in the tests, mixed speeds and stalls never caused a single replan.
+- **Per-move shield.** Before each move the executor checks the next cell against the current map and the other robots, independently of the plan.
+- **Commit cut.** A replan starts at the first step no robot has begun yet, plus `horizon` steps for planning time. Robots keep moving up to that step while the planner works. The new plan continues the old one from there, so no robot jumps, reverses or changes target mid-move. If a wall lands on a committed move, robots finish their current moves, stop, and the new plan starts from where they are.
+- **Planner process** ([engine/worker.py](engine/worker.py)). `PlannerWorker` runs the planner in its own process, one job at a time, with an explicit start method ("spawn"), so it behaves the same on Linux, WSL2, macOS and Windows. A result is used only if it's still valid for the current map and goals. If the worker overruns twice its budget or dies, it's restarted and robots wait at the cut. The worker keeps LaCAM's paused search between jobs.
+- **Watchdog.** If no robot can move for 60 ticks while a plan is in force, the engine replans. The tests require that it never trips.
+- **Tests** ([tests/test_live.py](tests/test_live.py)). After every tick: no shared cells (moving robots count in both), no blocked cells, and robots only ever arrive where they were heading.
+  - M2a's 1,000 random event sequences, now with speeds of 1–3 ticks per move, stalls of up to 6 ticks and cut horizons of 0–2.
+  - Broken planners, broken validation (a 2×2 rotation never moves), LaCAM alone, replay, the worker giving the same plan as in-process, and a killed worker being restarted.
+  - With the dependency check removed, 10 tests fail. With the shield removed, all still pass: the ordering alone keeps runs safe. With both removed, 29 fail.
+
+Next is M3: the pygame simulator.
 
 ## Run
 
@@ -53,7 +66,7 @@ pip install -r requirements-dev.txt
 python -m pytest tests
 ```
 
-The tests include 1,000 random event sequences, so the full run takes about a minute. For a quicker run with 100, set `V3_QUICK=1`.
+The tests include two sets of 1,000 random event sequences (M2a and M2b), so the full run takes about a minute and a half. For a quicker run with 100 each, set `V3_QUICK=1`.
 
 ```bash
 python scripts/fetch_movingai.py

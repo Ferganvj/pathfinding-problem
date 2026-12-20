@@ -55,6 +55,7 @@ class StepReport:
     status: str                  # "following" | "kept" | "replanned" | "planning" | "no plan" | "rejected" | "arrived"
     message: str = ""
     plan_version: int = 0
+    waiting: List[str] = field(default_factory=list)   # live engine: waiting for another robot or a plan
 
 
 class Engine:
@@ -336,10 +337,8 @@ class Engine:
         rec = json.loads(record_json)
         tup = lambda c: tuple(c)
         if use_recorded_plans:
-            planner = _RecordedPlanner(rec["plans"])
-        eng = cls(rec["rows"], rec["cols"], {tup(c) for c in rec["blocked"]},
-                  {k: tup(v) for k, v in rec["robots"].items()}, {k: tup(v) for k, v in rec["goals"].items()},
-                  planner=planner, stability_gain=rec["stability_gain"])
+            planner = cls._recorded_planner(rec)
+        eng = cls._from_record(rec, planner)
         events = deque(rec["events"])
         last = max([e["tick"] for e in rec["events"]], default=0)
         n = ticks if ticks is not None else last + 1
@@ -356,6 +355,18 @@ class Engine:
                     eng.delay(e["robot"], e["ticks"])
             eng.tick()
         return eng
+
+
+    @classmethod
+    def _from_record(cls, rec, planner) -> "Engine":
+        tup = lambda c: tuple(c)
+        return cls(rec["rows"], rec["cols"], {tup(c) for c in rec["blocked"]},
+                   {k: tup(v) for k, v in rec["robots"].items()}, {k: tup(v) for k, v in rec["goals"].items()},
+                   planner=planner, stability_gain=rec["stability_gain"])
+
+    @classmethod
+    def _recorded_planner(cls, rec):
+        return _RecordedPlanner(rec["plans"])
 
 
 class _RecordedPlanner:
