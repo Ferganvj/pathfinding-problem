@@ -35,7 +35,7 @@ v3-live-replanning/
   scripts/      benchmark, GIF recording, data collection, training, evaluation
 ```
 
-**MapSource** returns a full snapshot each time: `{timestamp, grid of free/blocked/unknown, source_healthy}`. The engine works out what changed. "Unknown" (a hand in view, a hidden marker) counts as blocked, and if it touches a robot, that robot stops.
+**MapSource** returns a full snapshot each time: `{timestamp, grid of free/blocked/unknown, source_healthy}`, and from M5b also `tracks` (moving obstacles with an estimated velocity). The engine works out what changed. "Unknown" (a hand in view, a hidden marker) counts as blocked, and if it touches a robot, that robot stops.
 
 The ML code (PyTorch and friends) is an optional install extra, so the planner, simulator and their tests never need it.
 
@@ -136,6 +136,7 @@ Set one end-to-end target from sense to act: camera exposure and transfer, perce
 
 ### M3 · pygame simulator
 - A 60 FPS window with v2's floor-plan look and legend. Draw and erase walls, and drag robots or goals, while robots move.
+- A scripted "person" that walks across the floor, to test moving obstacles before the camera exists.
 - A status bar showing the planner used (CBS / LaCAM / hold), the plan version, replan latency and conflicts resolved.
 - A GIF of a wall appearing and the robots rerouting.
 - **Done when:** the frame rate stays steady while the planner runs at full CPU, and robots reroute smoothly around new walls.
@@ -161,6 +162,16 @@ Set one end-to-end target from sense to act: camera exposure and transfer, perce
   - a box placed or removed triggers a reroute within the measured end-to-end latency
   - a hand over the table drives the affected cells to unknown and the nearby robots hold
   - covering a corner marker causes a safe stop
+
+### M5b · Moving obstacles (people, carts)
+Until this milestone, a moving obstacle is just cells that turn blocked, then free again, from one snapshot to the next. The safety layers keep robots out of those cells, but the planner only knows where the obstacle is now, not where it's going. So a person crossing the floor causes a replan almost every step, and robots about to step into the person's next cell have to hold. The v3 preview shows exactly this.
+
+- **Track:** group blocked cells that aren't explained by the static map or by robot markers into objects, follow them from frame to frame, and estimate each one's velocity, for example with a constant-velocity Kalman filter.
+- **Predict:** turn each track into the cells it will probably occupy over a short horizon (about 1–3 s), with the predicted area growing with uncertainty.
+- **Plan around the prediction:** add the predicted cells as time-indexed constraints, `(cell, t)`, which CBS and A* already support. Safe Interval Path Planning (SIPP; Phillips & Likhachev, ICRA 2011) is the standard single-robot method for known moving obstacles, and an option if time-indexed constraints get slow.
+- **Safety doesn't depend on the prediction:** the shield still uses what the camera sees now, plus a margin. The prediction only reduces holds and replans. People always have right of way: if a predicted path comes close, the robot holds rather than squeezing past.
+- **Tests:** simulator runs and recorded clips of a person crossing, measuring holds and replans per crossing and the minimum distance to the person.
+- **Done when:** with prediction on, a crossing causes fewer holds and replans than without it, and the minimum distance to the person never drops below the margin.
 
 ### M6 · Real robots
 - Small robots carrying markers. The M2b executor is reused unchanged.
