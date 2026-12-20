@@ -22,9 +22,24 @@ Each speed-up can be switched off (`solve(..., prioritize=False, targets=False, 
 - **LaCAM** (Okumura, AAAI 2023), written for v3 from the papers, with PIBT (Okumura et al., AIJ 2022) generating moves. It's much faster than CBS and complete: given enough time it finds a plan if one exists, and it can prove there is none (it does for the corridor swap and the full 2×2 rotation). Its plans are valid but not the shortest.
 - **Rotation-free by construction:** PIBT never proposes a move that closes a loop of robots, and every step is checked again before it's accepted.
 - **Resumable:** a search can stop at a deadline and continue on the next call with the same result, as long as the map and robots haven't changed.
-- **Fallback chain** (`planner.plan`): CBS for part of the budget, then LaCAM for the rest. `result.planner` says which one answered.
+- **Fallback chain** (`planner.plan`): LaCAM for the first half of the budget, then CBS for the rest. If LaCAM found a plan, CBS tries to replace it with an optimal one; if not, CBS gets its turn anyway. `result.planner` says which one answered. (Part 1 ran CBS first; part 2 swapped the order, see below.)
 
-Next is M2a part 2: temporary goals, plan stability, the simulated clock, property-based tests and the debug viewer.
+**M2a, part 2 is done:** the replanning engine ([engine/](engine/)).
+
+- **One step per `tick()`,** on a simulated clock. Events between ticks: `add_walls`, `remove_walls`, `set_goal` and `delay` (a robot stalls for some steps).
+- **Plan stability.** A plan that is still valid on the new map is kept. After a wall is removed, the engine replans only if the robots' remaining steps could drop by at least 3, and switches only if they really do.
+- **Temporary goals.** A robot whose goal is walled off gets the nearest reachable cell with at least 3 open sides, so it can't seal off a corridor or dead end. It is picked again after every map change, and the robot gets its real goal back as soon as that is reachable.
+- **Holds.** With no plan yet, robots hold, and LaCAM's paused search continues on the next tick. A stalled robot holds, and so does every robot about to move into its cell.
+- **Every plan and every step is validated** by [engine/validate.py](engine/validate.py), which shares no code with the planners: same cell, swaps, rotation loops, jumps, blocked cells, wrong starts or goals. A plan that fails is rejected and robots hold. A step that fails is not executed.
+- **Record and replay.** Every run keeps its start state, its events with their ticks, and every planner result. `Engine.replay()` rebuilds it exactly, with the planner or with the recorded results (so even a run planned against the wall clock replays step for step).
+- **Tests** ([tests/test_engine.py](tests/test_engine.py)). Every executed step is checked again with [tests/checks.py](tests/checks.py).
+  - 1,000 random sequences from Hypothesis: walls added and removed, goals moved, robots stalled. After the events stop, every robot must reach its goal or temporary goal, unless the planner proved there's no solution.
+  - Six deliberately broken planners (jumps, collisions, swaps, wrong starts, missing robots, moves through walls) are always rejected. With plan validation switched off, the step check still stops a 2×2 rotation.
+  - A run with CBS given no time completes through LaCAM alone.
+  - The random tests found two real bugs while this was built. Planned waits weren't counted as steps, so a robot with a wait in its plan never moved again. And the chain gave CBS no turn while LaCAM was still searching.
+- **Debug viewer:** `python scripts/view_record.py run.json` replays a record in a pygame window (`--png folder/` writes one image per tick instead).
+
+Next is M2b: the executor that lets robots run early or late without waiting for each other at every step, and the planner in its own process.
 
 ## Run
 
@@ -37,6 +52,8 @@ pip install -r requirements-dev.txt
 ```bash
 python -m pytest tests
 ```
+
+The tests include 1,000 random event sequences, so the full run takes about a minute. For a quicker run with 100, set `V3_QUICK=1`.
 
 ```bash
 python scripts/fetch_movingai.py
@@ -92,15 +109,16 @@ MovingAI maps, the first k robots of 10 "random" scenarios per row:
 
 Same layouts, 100 ms budget (`python scripts/benchmark.py --planners "v3,lacam,chain"`):
 
-| Layouts | CBS | LaCAM | Chain (CBS 50 ms, then LaCAM) |
+| Layouts | CBS | LaCAM | Chain (LaCAM, then CBS) |
 |---|---|---|---|
-| Random layouts (210) | 196 | 209 | 209 |
-| MovingAI maps (100) | 79 | 100 | 98 |
-| **All** | **275/310 (89%)** | **309/310 (100%)** | **307/310 (99%)** |
+| Random layouts (210) | 195 | 209 | 209 |
+| MovingAI maps (100) | 82 | 100 | 100 |
+| **All** | **277/310 (89%)** | **309/310 (100%)** | **309/310 (100%)** |
 
-- LaCAM's 95th-percentile time was 80 ms or less on every row, and usually under 30 ms.
+- LaCAM's 95th-percentile time was 58 ms or less on every row, and usually under 30 ms.
 - **Plan cost:** LaCAM's plans cost 1–18% more than CBS's optimal plans, depending on the row (sum of arrival times, on layouts both solved).
-- **Chain misses:** the chain missed two layouts that LaCAM alone solves, because it gives LaCAM only the second half of the budget.
+- **The chain** solves everything LaCAM solves. On the 276 layouts CBS can solve, it returned the optimal plan on 268 (97%); the misses are the most crowded MovingAI rows, where CBS ran out of time and the chain kept LaCAM's plan. When CBS can't finish, the chain uses about 90 ms of its 100: CBS stops 10 ms early, because it can run a few milliseconds past its own deadline.
+- **Order changed in M2a part 2.** With CBS first (part 1), the chain solved 307/310, because LaCAM only got the second half of the budget. LaCAM-first also fixes a case the engine's random tests found: a robot parked in the only entrance to another's goal, which LaCAM can't solve in 20 s and CBS solves at once.
 - **A known hard pattern for LaCAM:** goals in a dead end whose only way in passes over other robots' goals, so the robots must arrive deepest-goal-first. One random test layout (22×16, 20 robots) has this. CBS and LaCAM both fail on it, even with 10–20 s. Planning robots one at a time, farthest from their goal first, solves it immediately. LaCAM is complete, but its search is exhaustive, and in Python it explores only about 2,000 configurations per second.
 
 Results near the 100 ms mark vary a little between runs. Run the script to reproduce them on your machine.

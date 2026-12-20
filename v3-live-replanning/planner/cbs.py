@@ -173,12 +173,14 @@ class _Node:
 
 
 def solve(grid: Grid, agents: Sequence[Agent], time_limit_s: float, forbid_rotations: bool = True,
-          prioritize: bool = True, targets: bool = True, tiebreak: bool = True) -> PlanResult:
+          prioritize: bool = True, targets: bool = True, tiebreak: bool = True,
+          max_nodes: Optional[int] = None) -> PlanResult:
     """Plan collision-free paths for all robots, or report why not, within the time limit.
 
     `forbid_rotations=False` reproduces plain CBS (only swaps count as cycle
     conflicts). The other switches turn the M1 part 2 speed-ups off; both exist
-    for tests and comparisons.
+    for tests and comparisons. `max_nodes` caps the search by node count as well
+    as time, which makes results independent of machine speed (used in tests).
     """
     t0 = time.monotonic()
     deadline = t0 + time_limit_s
@@ -217,7 +219,7 @@ def solve(grid: Grid, agents: Sequence[Agent], time_limit_s: float, forbid_rotat
     res.nodes_generated = 1
 
     while heap:
-        if time.monotonic() > deadline:
+        if time.monotonic() > deadline or max_nodes is not None and res.nodes_expanded >= max_nodes:
             return finish("timeout")
         node = heapq.heappop(heap)
         res.nodes_expanded += 1

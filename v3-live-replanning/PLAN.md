@@ -41,9 +41,11 @@ The ML code (PyTorch and friends) is an optional install extra, so the planner, 
 
 ## Planning: fallback chain
 
-1. **CBS with a hard time limit** (about 100 ms). A* receives the same deadline, so the limit holds.
-2. If CBS doesn't finish: **LaCAM, using PIBT to generate moves**. LaCAM is complete: given enough time it finds a solution whenever one exists. It is not guaranteed to finish within any one deadline, so its search **is kept and continued on the next tick** instead of being restarted (the approach of Real-Time LaCAM, SoCS 2025). Standalone PIBT is not a separate step: LaCAM already runs it, and on its own it only guarantees arrival on maps without dead ends.
+1. **LaCAM, using PIBT to generate moves,** for the first half of the budget (about 100 ms in all). It usually finds a valid plan within a few milliseconds. LaCAM is complete: given enough time it finds a solution whenever one exists. It is not guaranteed to finish within any one deadline, so its search **is kept and continued on the next tick** instead of being restarted (the approach of Real-Time LaCAM, SoCS 2025). Standalone PIBT is not a separate step: LaCAM already runs it, and on its own it only guarantees arrival on maps without dead ends.
+2. **CBS with a hard time limit** for the rest of the budget; A* receives the same deadline, so the limit holds. If LaCAM found a plan, CBS tries to replace it with an optimal one. If LaCAM didn't, CBS still gets its turn: some layouts (a robot parked in the only entrance to another's goal) are slow for LaCAM's exhaustive search and easy for CBS.
 3. If no valid plan is ready: robots **hold** (see Execution). Holding is the only option guaranteed to be ready in time.
+
+*Changed in M2a:* the order was CBS first, then LaCAM. The M2a part 1 benchmark showed CBS-first cost layouts that LaCAM alone solves, and the property-based tests found layouts where LaCAM alone stalls, so both now always get a turn.
 
 **Liveness, stated precisely:** after the last map change, if the problem (with any temporary goals) is solvable, every robot reaches its goal within a bounded number of steps. M2a tests exactly this.
 
@@ -116,7 +118,7 @@ Set one end-to-end target from sense to act: camera exposure and transfer, perce
 - **Done when:** ported tests pass, and the share solved within 100 ms beats v2 on the same layouts at the same budget, measured by the same script. (For reference, at a 1 s budget, v2 solved 29, 26 and 18 of 30 layouts for 8 robots on 22×16 at 10, 20 and 30% obstacles.)
 
 ### M2a · Replanning engine, synchronous
-- Fallback chain (CBS → persistent LaCAM → hold), plan stability, temporary goals, the plan-validity rules above.
+- Fallback chain (persistent LaCAM → CBS → hold), plan stability, temporary goals, the plan-validity rules above.
 - A synchronous planner and a simulated clock.
 - A minimal pygame viewer as a debugging aid (not the M3 app).
 - An independent validator, run over every step of every run:

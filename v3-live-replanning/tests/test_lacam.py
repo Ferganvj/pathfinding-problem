@@ -97,16 +97,39 @@ def test_prechecks():
     assert solve_lacam(Grid(3, 3), [Agent("A", (0, 0), (2, 2)), Agent("B", (0, 2), (2, 2))], 1).status == "invalid"
 
 
-def test_chain_uses_cbs_when_it_finishes():
+def test_chain_returns_the_optimal_plan_when_cbs_finishes():
     grid, agents = random_instance(8, 12, 0.1, 4, 1)
     r, search = plan(grid, agents, 1.0)
     assert r.status == "solved" and r.planner == "CBS" and search is None
+    assert r.cost == solve(grid, agents, 1.0).cost
 
 
-def test_chain_falls_back_to_lacam_and_can_continue():
+def test_chain_keeps_lacams_plan_when_cbs_cannot_improve_in_time():
     grid, agents = random_instance(16, 22, 0.2, 24, 3)
-    r, search = plan(grid, agents, 0.0005, cbs_share=0.0)   # CBS gets no time
-    assert r.planner == "LaCAM" and search is not None
-    while r.status == "timeout":
-        r, search = plan(grid, agents, 0.0005, lacam=search)
+    r, _ = plan(grid, agents, 5.0, max_nodes=2000)   # CBS gets at most 2000 nodes: not enough here
+    assert r.planner == "LaCAM"
     assert_valid(r, grid, agents)
+
+
+def test_chain_can_continue_a_paused_lacam_search():
+    grid, agents = random_instance(16, 22, 0.2, 24, 3)
+    r, search = plan(grid, agents, 5.0, max_nodes=5)  # LaCAM stops after 5 expansions
+    assert r.status == "timeout" and search is not None
+    while r.status == "timeout":
+        r, search = plan(grid, agents, 5.0, lacam=search, improve=False, max_nodes=5)
+    assert r.planner == "LaCAM"
+    assert_valid(r, grid, agents)
+
+
+# Found by the engine's property-based test: A3 parked at (1, 5), the only way
+# into A4's goal at (0, 5). LaCAM can't solve it in 20 s; CBS solves it at once.
+DEAD_END_WALLS = {(0, 3), (0, 4), (2, 2), (2, 4), (2, 5), (4, 0), (5, 2), (6, 3), (6, 5)}
+DEAD_END_ROBOTS = [Agent("A1", (0, 0), (0, 0)), Agent("A2", (2, 1), (2, 0)), Agent("A3", (1, 5), (1, 5)),
+                   Agent("A4", (2, 3), (0, 5)), Agent("A5", (4, 2), (4, 2)), Agent("A6", (5, 1), (6, 1))]
+
+
+def test_chain_gives_cbs_a_turn_when_lacam_times_out():
+    grid = Grid(6, 8, DEAD_END_WALLS)
+    r, search = plan(grid, DEAD_END_ROBOTS, 3600.0, max_nodes=2000)
+    assert r.status == "solved" and r.planner == "CBS" and search is None
+    assert_valid(r, grid, DEAD_END_ROBOTS)

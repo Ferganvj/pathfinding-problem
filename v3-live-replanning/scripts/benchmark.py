@@ -6,7 +6,7 @@ Planners compared, all with the same time budget:
 - v3 basic:  v3 with the M1 part 2 speed-ups switched off (as in part 1).
 - v3:        v3 CBS with cardinal-conflict priority, target reasoning and tie-breaking.
 - lacam:     v3's LaCAM alone (fast, complete, not optimal).
-- chain:     the fallback chain: CBS for half the budget, then LaCAM.
+- chain:     the fallback chain: LaCAM for half the budget, then CBS for the rest.
 
 Per row: share solved within the budget (by measured wall time), p95 solve time
 over all layouts (failures included), and notes: whether plan costs match v2's,
@@ -159,6 +159,11 @@ def bench_row(label, robots, layouts, budget_ms, totals):
         if both:
             extra = sum(solved["lacam"][k] for k in both) / sum(solved["v3"][k] for k in both) - 1
             notes.append(f"LaCAM cost +{100 * extra:.0f}% vs optimal on {len(both)}")
+    if "chain" in PLANNERS and "v3" in PLANNERS:
+        both = [k for k in solved["chain"] if k in solved["v3"]]
+        if both:
+            optimal = sum(solved["chain"][k] == solved["v3"][k] for k in both)
+            notes.append(f"chain optimal on {optimal}/{len(both)}")
     if v2_rotations:
         notes.append(f"{v2_rotations} v2 plan(s) with a rotation")
     if bad:

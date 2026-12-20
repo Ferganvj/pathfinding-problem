@@ -89,15 +89,20 @@ class LaCAM:
     def done(self) -> bool:
         return self.result.status != "timeout"
 
-    def run(self, deadline: float) -> PlanResult:
-        """Search until solved, proved unsolvable, or `deadline` (time.monotonic()) passes."""
+    def run(self, deadline: float, max_expansions: Optional[int] = None) -> PlanResult:
+        """Search until solved, proved unsolvable, or `deadline` (time.monotonic()) passes.
+
+        `max_expansions` also stops it after that many expansions in this call, which
+        makes results independent of machine speed (used in tests).
+        """
         if self.done:
             return self.result
         t0 = time.monotonic()
         n = len(self.ids)
+        stop_at = None if max_expansions is None else self.result.nodes_expanded + max_expansions
         try:
             while self.open:
-                if time.monotonic() > deadline:
+                if time.monotonic() > deadline or stop_at is not None and self.result.nodes_expanded >= stop_at:
                     return self.result
                 node = self.open[-1]
                 if node.config == self.goals:
