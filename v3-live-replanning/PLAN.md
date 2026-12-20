@@ -237,4 +237,5 @@ The classical pipeline from M4–M5 stays as the baseline, the fallback and a cr
   - Keep the repository on the Linux filesystem, not under `/mnt/c`, for speed.
   - No OS-specific paths or shell commands in code; use `pathlib`, and keep config in one file.
   - CI runs the tests on Linux, CPU only, installing CPU-only PyTorch when the ML extra is tested; GPU training is a local step.
+- **LaCAM:** our own implementation, written from the papers (not Kei18's reference code), so it follows v3's rules (no rotations, resumable search) and is fully tested.
 - **Labelling time:** no deadline; this is an ongoing project. Labelling happens in short sessions as data comes in. M8's loop already favours that: each retraining round only needs the newly logged hard cases corrected.

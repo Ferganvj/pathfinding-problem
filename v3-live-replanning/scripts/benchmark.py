@@ -4,7 +4,9 @@ Planners compared, all with the same time budget:
 - v2:        v2's CBS, node cap lifted and congestion off, so only time limits it.
              Its A* can't be interrupted, so it may overrun the budget.
 - v3 basic:  v3 with the M1 part 2 speed-ups switched off (as in part 1).
-- v3:        v3 with cardinal-conflict priority, target reasoning and tie-breaking.
+- v3:        v3 CBS with cardinal-conflict priority, target reasoning and tie-breaking.
+- lacam:     v3's LaCAM alone (fast, complete, not optimal).
+- chain:     the fallback chain: CBS for half the budget, then LaCAM.
 
 Per row: share solved within the budget (by measured wall time), p95 solve time
 over all layouts (failures included), and notes: whether plan costs match v2's,
@@ -32,7 +34,7 @@ DATA = V3 / "data" / "movingai"
 sys.path.insert(0, str(V3))
 sys.path.append(str(V3.parent / "v2-cbs-robot"))  # after v3, so v3's tests package wins
 
-from planner import Agent, Grid, make_grid, solve  # noqa: E402
+from planner import Agent, Grid, make_grid, plan, solve, solve_lacam  # noqa: E402
 from tests.checks import action_dependency_graph_has_cycle, collisions  # noqa: E402
 
 from cbs_sim import cbs as v2_cbs  # noqa: E402
@@ -58,7 +60,8 @@ MOVINGAI_SUITES = [
     ("room-32-32-4", (8, 16)),
 ]
 
-PLANNERS = ("v2", "v3 basic", "v3")
+ALL_PLANNERS = ("v2", "v3 basic", "v3", "lacam", "chain")
+PLANNERS = ["v2", "v3 basic", "v3"]   # set from --planners
 
 
 # --- layouts ----------------------------------------------------------------------
@@ -96,7 +99,12 @@ def run(planner, grid, agents, budget_s):
         return run_v2(grid, agents, budget_s)
     basic = planner == "v3 basic"
     t0 = time.perf_counter()
-    r = solve(grid, agents, budget_s, prioritize=not basic, targets=not basic, tiebreak=not basic)
+    if planner == "lacam":
+        r = solve_lacam(grid, agents, budget_s)
+    elif planner == "chain":
+        r, _ = plan(grid, agents, budget_s)
+    else:
+        r = solve(grid, agents, budget_s, prioritize=not basic, targets=not basic, tiebreak=not basic)
     ms = (time.perf_counter() - t0) * 1000
     return ms, (r.paths if r.status == "solved" else None), r.cost
 
@@ -141,16 +149,23 @@ def bench_row(label, robots, layouts, budget_ms, totals):
     for p in PLANNERS:
         totals[p][0] += len(solved[p])
         totals[p][1] += n
-    both = [k for k in solved["v2"] if k in solved["v3"]]
-    same = sum(solved["v2"][k] == solved["v3"][k] for k in both)
-    notes = [f"cost = v2 on {same}/{len(both)}"]
+    notes = []
+    if "v2" in PLANNERS and "v3" in PLANNERS:
+        both = [k for k in solved["v2"] if k in solved["v3"]]
+        same = sum(solved["v2"][k] == solved["v3"][k] for k in both)
+        notes.append(f"cost = v2 on {same}/{len(both)}")
+    if "lacam" in PLANNERS and "v3" in PLANNERS:
+        both = [k for k in solved["lacam"] if k in solved["v3"]]
+        if both:
+            extra = sum(solved["lacam"][k] for k in both) / sum(solved["v3"][k] for k in both) - 1
+            notes.append(f"LaCAM cost +{100 * extra:.0f}% vs optimal on {len(both)}")
     if v2_rotations:
         notes.append(f"{v2_rotations} v2 plan(s) with a rotation")
     if bad:
         notes.append(f"{bad} plan(s) with collisions!")
     solved_txt = " / ".join(f"{len(solved[p])}/{n}" for p in PLANNERS)
     p95_txt = " / ".join(f"{pct(times[p], 95):.0f}" for p in PLANNERS)
-    worst = max(0.0, max(times["v3"]) - budget_ms)
+    worst = max(0.0, max(max(times[p]) for p in PLANNERS if p != "v2") - budget_ms)
     print(f"| {label} | {robots} | {solved_txt} | {p95_txt} | {worst:.0f} | {'; '.join(notes)} |")
 
 
@@ -160,10 +175,15 @@ def main():
     ap.add_argument("--scenarios", type=int, default=10, help="MovingAI scenario files per row (max 25)")
     ap.add_argument("--budget-ms", type=float, default=100)
     ap.add_argument("--suite", choices=("all", "random", "movingai"), default="all")
+    ap.add_argument("--planners", default="v2,v3 basic,v3",
+                    help=f"comma-separated, from: {', '.join(ALL_PLANNERS)}")
     args = ap.parse_args()
+    PLANNERS[:] = [p.strip() for p in args.planners.split(",")]
+    assert all(p in ALL_PLANNERS for p in PLANNERS), PLANNERS
 
     totals = {p: [0, 0] for p in PLANNERS}
-    header = ("| Layouts | Robots | Solved: v2 / v3 basic / v3 | p95 ms: v2 / v3 basic / v3 "
+    names = " / ".join(PLANNERS)
+    header = (f"| Layouts | Robots | Solved: {names} | p95 ms: {names} "
               "| v3 worst overrun ms | Notes |\n|---|---|---|---|---|---|")
     print(f"Budget {args.budget_ms:.0f} ms.\n")
 

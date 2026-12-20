@@ -17,7 +17,14 @@ v3 will let robots keep moving and replan while the map changes, first from mous
 
 Each speed-up can be switched off (`solve(..., prioritize=False, targets=False, tiebreak=False)`). A test checks that all eight combinations give the same optimal plan cost.
 
-Next is M2a: the replanning engine.
+**M2a, part 1 is done:** LaCAM and the fallback chain.
+
+- **LaCAM** (Okumura, AAAI 2023), written for v3 from the papers, with PIBT (Okumura et al., AIJ 2022) generating moves. It's much faster than CBS and complete: given enough time it finds a plan if one exists, and it can prove there is none (it does for the corridor swap and the full 2×2 rotation). Its plans are valid but not the shortest.
+- **Rotation-free by construction:** PIBT never proposes a move that closes a loop of robots, and every step is checked again before it's accepted.
+- **Resumable:** a search can stop at a deadline and continue on the next call with the same result, as long as the map and robots haven't changed.
+- **Fallback chain** (`planner.plan`): CBS for part of the budget, then LaCAM for the rest. `result.planner` says which one answered.
+
+Next is M2a part 2: temporary goals, plan stability, the simulated clock, property-based tests and the debug viewer.
 
 ## Run
 
@@ -80,5 +87,20 @@ MovingAI maps, the first k robots of 10 "random" scenarios per row:
 - **The time limit holds.** v3 returned at most 4 ms past its budget, mostly 1–2 ms. v2's 95th-percentile time reached 185 ms on one row, because its A* can't be interrupted.
 - **The speed-ups matter most on crowded maps.** For example, on the 12×8 tabletop with 20% walls and 8 robots, v3 solves 27 of 30, against 18 without the speed-ups.
 - **Rotations are rare in practice.** None of v2's plans in these runs contained one. [tests/test_planner.py](tests/test_planner.py) shows a case where plain CBS returns one and v3 rules it out.
+
+### CBS vs LaCAM
+
+Same layouts, 100 ms budget (`python scripts/benchmark.py --planners "v3,lacam,chain"`):
+
+| Layouts | CBS | LaCAM | Chain (CBS 50 ms, then LaCAM) |
+|---|---|---|---|
+| Random layouts (210) | 196 | 209 | 209 |
+| MovingAI maps (100) | 79 | 100 | 98 |
+| **All** | **275/310 (89%)** | **309/310 (100%)** | **307/310 (99%)** |
+
+- LaCAM's 95th-percentile time was 80 ms or less on every row, and usually under 30 ms.
+- **Plan cost:** LaCAM's plans cost 1–18% more than CBS's optimal plans, depending on the row (sum of arrival times, on layouts both solved).
+- **Chain misses:** the chain missed two layouts that LaCAM alone solves, because it gives LaCAM only the second half of the budget.
+- **A known hard pattern for LaCAM:** goals in a dead end whose only way in passes over other robots' goals, so the robots must arrive deepest-goal-first. One random test layout (22×16, 20 robots) has this. CBS and LaCAM both fail on it, even with 10–20 s. Planning robots one at a time, farthest from their goal first, solves it immediately. LaCAM is complete, but its search is exhaustive, and in Python it explores only about 2,000 configurations per second.
 
 Results near the 100 ms mark vary a little between runs. Run the script to reproduce them on your machine.

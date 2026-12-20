@@ -80,6 +80,7 @@ class PlanResult:
     conflicts_resolved: int = 0
     low_level_expansions: int = 0
     elapsed_ms: float = 0.0
+    planner: str = "CBS"            # which planner produced this result
 
 
 def at(path: Path, t: int) -> Cell:
