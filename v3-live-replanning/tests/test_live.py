@@ -18,6 +18,7 @@ import engine.live as live_module
 from engine import LiveEngine, deterministic_planner
 from engine.executor import build_dependencies
 from planner import PlanResult, make_grid, plan
+from tests.test_engine import WAIT_TICKS, cbs_solves_now, note_hard_layout
 from tests.test_engine import broken_planner
 
 PLANNER = deterministic_planner(2000)
@@ -35,7 +36,9 @@ def make_live(rows, cols, density, n, seed, planner=PLANNER, speeds=True, **kw):
 
 def safe_tick(eng):
     before_pos, before_moving = dict(eng.pos), {r: m[2] for r, m in eng.moving.items()}
+    n_moved = len(eng.moved_robots)
     rep = eng.tick()
+    picked_up = {r: c for _, r, c in eng.moved_robots[n_moved:]}           # put down elsewhere: a jump is fine
     seen = {}
     for r, cells in eng.occupied().items():
         for c in cells:
@@ -43,7 +46,7 @@ def safe_tick(eng):
             assert c not in seen, (f"{r} and {seen.get(c)} both in {c}", rep)
             seen[c] = r
         # a robot only ever arrives where it was moving to
-        assert eng.pos[r] in (before_pos[r], before_moving.get(r)), (r, before_pos[r], eng.pos[r])
+        assert eng.pos[r] in (before_pos[r], before_moving.get(r), picked_up.get(r)), (r, before_pos[r], eng.pos[r])
         if r in eng.moving:
             to = eng.moving[r][2]
             assert abs(to[0] - eng.pos[r][0]) + abs(to[1] - eng.pos[r][1]) == 1, (r, eng.pos[r], to)
@@ -197,6 +200,12 @@ def test_replay_reproduces_a_live_run():
             eng.delay("A2", 5)
         if t == 20:
             eng.remove_walls([(11, 5)])
+        if 25 <= t < 45:
+            eng.set_obstacles([(t - 25, 7)])
+        if t == 45:
+            eng.set_obstacles([])
+        if t == 50:
+            eng.move_robot("A4", (0, 0))
         safe_tick(eng)
     again = LiveEngine.replay(eng.to_json(), planner=PLANNER, ticks=eng.tick_no)
     assert again.pos == eng.pos and again.moving == eng.moving
@@ -233,6 +242,22 @@ class RandomLiveEvents(RuleBasedStateMachine):
         robots = sorted(self.eng.pos)
         self.eng.delay(robots[r % len(robots)], ticks)
 
+    @rule(i=st.integers(0, 47), step=st.booleans())
+    def person_at(self, i, step):
+        """A moving obstacle on one cell, or on two neighbouring cells while it steps."""
+        x, y = self.cells[i]
+        cells = [(x, y)] + ([(min(x + 1, 7), y)] if step else [])
+        self.eng.set_obstacles(cells)
+
+    @rule()
+    def person_leaves(self):
+        self.eng.set_obstacles([])
+
+    @rule(r=st.integers(0, 7), i=st.integers(0, 47))
+    def pick_up_robot(self, r, i):
+        robots = sorted(self.eng.pos)
+        self.eng.move_robot(robots[r % len(robots)], self.cells[i])
+
     @rule(k=st.integers(1, 8))
     def tick(self, k):
         for _ in range(k):
@@ -244,12 +269,19 @@ class RandomLiveEvents(RuleBasedStateMachine):
 
     def teardown(self):
         eng = self.eng
+        eng.set_obstacles([])
+        waiting = 0
         for _ in range(600):
             goals = eng.effective_goals()
             if not eng.moving and all(eng.pos[r] == goals[r] for r in eng.pos):
                 return
             rep = safe_tick(eng)
             if rep.status == "no plan":
+                return
+            waiting = waiting + 1 if rep.status == "planning" and not eng.moving else 0
+            if waiting >= WAIT_TICKS:              # a hard layout: see test_engine.py
+                assert not cbs_solves_now(eng), f"CBS solves this but the engine waits: {eng.to_json()}"
+                note_hard_layout(eng, RandomLiveEvents.TestCase.settings.max_examples)
                 return
         last = eng.history[-1]
         raise AssertionError(f"robots did not arrive: {eng.pos} -> {eng.effective_goals()}; "

@@ -72,6 +72,9 @@ class LiveEngine(Engine):
         self._still = 0
         self._failed_key = None
         self._replan = False                                         # the current plan can't be finished
+        self.last_result: Optional[PlanResult] = None                # the plan robots are following
+        self._deferred: Dict[str, Cell] = {}                         # robot moves waiting for a step to finish
+        self.moved_robots: List[Tuple[int, str, Cell]] = []          # (tick, robot, cell) of moves done
         self.record.update({"engine": "live", "speeds": dict(self.speeds), "horizon": horizon,
                             "mode": "async" if _is_async(self.planner) else "sync"})
 
@@ -81,6 +84,44 @@ class LiveEngine(Engine):
         """As in M2a, but a cell a robot is moving into is never blocked either."""
         busy = set(self.pos.values()) | {m[2] for m in self.moving.values()}
         return super().add_walls([c for c in cells if tuple(c) not in busy])
+
+    def set_obstacles(self, cells: Sequence[Cell]) -> Set[Cell]:
+        """As in M2a, but a cell a robot is moving into is never blocked either."""
+        busy = set(self.pos.values()) | {m[2] for m in self.moving.values()}
+        return super().set_obstacles([c for c in cells if tuple(c) not in busy])
+
+    def move_robot(self, robot: str, cell: Cell) -> bool:
+        """Pick a robot up and put it down somewhere else (in the simulator, by dragging it).
+
+        Refused while it is moving, or onto a wall or another robot. The current plan
+        can't continue after a jump, so robots finish their current moves and plan
+        again from where they are.
+        """
+        cell = tuple(cell)
+        if robot not in self.pos or not self._inside(cell) or cell in self.walls:
+            return False
+        self._event("move_robot", robot=robot, cell=list(cell))
+        if robot in self.moving:                                    # do it when the current step is done
+            self._deferred[robot] = cell
+            return True
+        return self._move_now(robot, cell)
+
+    def _move_now(self, robot: str, cell: Cell) -> bool:
+        busy = set(self.pos.values()) | {m[2] for m in self.moving.values()}
+        if cell in self.blocked or cell in busy:
+            return False
+        self.pos[robot] = cell
+        self.plan_paths = None
+        self.deps = {}
+        self.limit = None
+        self._cut = None
+        self._replan = False
+        self._try_improve = False
+        self._failed_key = None
+        self._drain = bool(self.moving)
+        self._dirty = True
+        self.moved_robots.append((self.tick_no, robot, cell))
+        return True
 
     @property
     def arrived(self) -> bool:
@@ -282,6 +323,7 @@ class LiveEngine(Engine):
             self.progress = {rid: n - low for rid, n in self.progress.items()}
             self.moving = {rid: (k - low, left, to) for rid, (k, left, to) in self.moving.items()}
         self.deps = build_dependencies(self.plan_paths)
+        self.last_result = r
         self.plan_by = r.planner
         self.plan_version += 1
         self.limit = None
@@ -303,6 +345,9 @@ class LiveEngine(Engine):
                 arrived_now.append(r)
             else:
                 self.moving[r] = (k, left - 1, to)
+        for r in sorted(self._deferred):
+            if r not in self.moving:
+                self._move_now(r, self._deferred.pop(r))            # refused if the cell was taken meanwhile
         cells = {c: r for r, occ in self.occupied().items() for c in occ}
         started, held, waiting = [], [], []
         for r in sorted(self.pos):

@@ -43,7 +43,7 @@ def _worker_main(jobs, results, budget_s: float, max_nodes: Optional[int]) -> No
         kept = (key, search) if search is not None else None
         results.put(("result", job_id, {
             "status": r.status, "planner": r.planner, "message": r.message, "cost": r.cost,
-            "elapsed_ms": r.elapsed_ms,
+            "elapsed_ms": r.elapsed_ms, "conflicts_resolved": r.conflicts_resolved,
             "paths": {k: [list(c) for c in v] for k, v in (r.paths or {}).items()}}))
 
 
@@ -103,7 +103,8 @@ class PlannerWorker:
                 self.planning_ms.append(d["elapsed_ms"])
                 paths = {k: [tuple(c) for c in v] for k, v in d["paths"].items()} or None
                 got = (msg[1], PlanResult(status=d["status"], paths=paths, cost=d["cost"], planner=d["planner"],
-                                          message=d["message"], elapsed_ms=d["elapsed_ms"]))
+                                          message=d["message"], elapsed_ms=d["elapsed_ms"],
+                                          conflicts_resolved=d["conflicts_resolved"]))
                 self._pending = None
 
     def overrun(self) -> bool:

@@ -28,12 +28,12 @@ Each speed-up can be switched off (`solve(..., prioritize=False, targets=False, 
 
 - **One step per `tick()`,** on a simulated clock. Events between ticks: `add_walls`, `remove_walls`, `set_goal` and `delay` (a robot stalls for some steps).
 - **Plan stability.** A plan that is still valid on the new map is kept. After a wall is removed, the engine replans only if the robots' remaining steps could drop by at least 3, and switches only if they really do.
-- **Temporary goals.** A robot whose goal is walled off gets the nearest reachable cell with at least 3 open sides, so it can't seal off a corridor or dead end. It is picked again after every map change, and the robot gets its real goal back as soon as that is reachable.
+- **Temporary goals.** A robot whose goal is walled off gets the nearest reachable cell with at least 3 open sides that also doesn't cut the map in two (an articulation point, such as the only way out of a dead end), so a parked robot can't seal others in. It is picked again after every map change, and the robot gets its real goal back as soon as that is reachable.
 - **Holds.** With no plan yet, robots hold, and LaCAM's paused search continues on the next tick. A stalled robot holds, and so does every robot about to move into its cell.
 - **Every plan and every step is validated** by [engine/validate.py](engine/validate.py), which shares no code with the planners: same cell, swaps, rotation loops, jumps, blocked cells, wrong starts or goals. A plan that fails is rejected and robots hold. A step that fails is not executed.
 - **Record and replay.** Every run keeps its start state, its events with their ticks, and every planner result. `Engine.replay()` rebuilds it exactly, with the planner or with the recorded results (so even a run planned against the wall clock replays step for step).
 - **Tests** ([tests/test_engine.py](tests/test_engine.py)). Every executed step is checked again with [tests/checks.py](tests/checks.py).
-  - 1,000 random sequences from Hypothesis: walls added and removed, goals moved, robots stalled. After the events stop, every robot must reach its goal or temporary goal, unless the planner proved there's no solution.
+  - 1,000 random sequences from Hypothesis: walls added and removed, goals moved, robots stalled. After the events stop, every robot must reach its goal or temporary goal, unless the planner proved there's no solution. The one other exception is a "hard layout": robots have waited 20 ticks for a plan and CBS with the same node budget can't solve the state either. Robots then wait safely, which is the right behaviour, but those may be at most 1% of the sequences; if CBS can solve the state, the test fails.
   - Six deliberately broken planners (jumps, collisions, swaps, wrong starts, missing robots, moves through walls) are always rejected. With plan validation switched off, the step check still stops a 2×2 rotation.
   - A run with CBS given no time completes through LaCAM alone.
   - The random tests found two real bugs while this was built. Planned waits weren't counted as steps, so a robot with a wait in its plan never moved again. And the chain gave CBS no turn while LaCAM was still searching.
@@ -52,7 +52,24 @@ Each speed-up can be switched off (`solve(..., prioritize=False, targets=False, 
   - Broken planners, broken validation (a 2×2 rotation never moves), LaCAM alone, replay, the worker giving the same plan as in-process, and a killed worker being restarted.
   - With the dependency check removed, 10 tests fail. With the shield removed, all still pass: the ordering alone keeps runs safe. With both removed, 29 fail.
 
-Next is M3: the pygame simulator.
+**M3 is done:** the simulator ([sim/](sim/), [scripts/simulator.py](scripts/simulator.py)).
+
+![Robots rerouting around a person and a wall drawn while they move](docs/v3-sim.gif)
+
+- **A pygame window** in v2's floor-plan look, with a legend, a status bar (state, planner, plan version, last replan time, conflicts resolved, step) and a side panel listing each robot's status and recent events.
+- **Edit the map while robots move.** Left-drag draws walls, right-drag erases them, and dragging a robot or a goal moves it. A robot that is mid-move is put down when it finishes that move.
+- **A scripted person** (press `P`) walks back and forth across the floor. Robots treat the cells the person is in or stepping into as blocked, and replan as they change. The person walks around parked robots and waits for moving ones. This is the stand-in for camera-tracked people until M5b.
+- **Smooth motion.** The engine ticks 10 times a second and robots are drawn between cells. The planner runs in its own process, so the window keeps drawing while it plans.
+- **Frame times** with the planner busy: 3.3 ms median, 4.5 ms p95 and 17 ms worst over the test run (one frame over 16.7 ms). With the planner in the same process, the worst frame was 237 ms, which is why the window uses the worker. After start-up the main loop freezes long-lived memory (`gc.freeze()`), so a full garbage collection doesn't stall a frame.
+- **Tests** ([tests/test_sim.py](tests/test_sim.py)) drive the app headless: drawing, erasing, dragging robots and goals, the person, pause, restart, and the frame-time check above. After every step, no robot is on a wall or the person's cells, no two robots share a cell, and robots only move to a neighbouring cell or where the user put them.
+- The M2b random tests now also move the person around and pick robots up and put them down.
+- **The README GIF** is recorded by [scripts/record_sim.py](scripts/record_sim.py), a scripted run of the real app (needs ffmpeg).
+
+So far the window has only been run headless (in the tests and for the GIF), not checked on a real display.
+
+**Known limit found while testing:** Hypothesis found a 6×8 layout with 8 robots that has a solution, but one robot must leave a one-cell-wide corridor and come back after two others are in. Neither planner finds that plan within a minute, so the robots hold safely and wait. A test keeps that layout so the behaviour can't change unnoticed. Layouts like this turn up in about 1 of 1,000 random sequences, and which ones Hypothesis generates depends on how the tests are invoked, so the random tests used to pass or fail by luck. They now allow such layouts (see M2a's tests above). Finding such plans needs a faster LaCAM (a compiled version) or a planner that reasons about corridors; neither is planned yet.
+
+Next is M4: calibration and recorded-video replay.
 
 ## Run
 
@@ -66,7 +83,25 @@ pip install -r requirements-dev.txt
 python -m pytest tests
 ```
 
-The tests include two sets of 1,000 random event sequences (M2a and M2b), so the full run takes about a minute and a half. For a quicker run with 100 each, set `V3_QUICK=1`.
+The tests include two sets of 1,000 random event sequences (M2a and M2b), so the full run takes a few minutes. For a quicker run with 100 each, set `V3_QUICK=1`.
+
+```bash
+python scripts/simulator.py
+```
+
+Opens the simulator. Options: `--robots 8`, `--rows`, `--cols`, `--seed`, `--person` (start with the person walking), `--budget-ms` (planning budget per replan) and `--in-process` (plan in the window's own process, to compare frame times).
+
+| Input | Action |
+|---|---|
+| Left-drag on empty floor | Draw walls |
+| Right-drag | Erase walls |
+| Drag a robot or a goal | Move it |
+| `Space` | Pause or resume |
+| `S` | One step while paused |
+| `P` | Person on or off |
+| `R` | Restart the same layout |
+| `N` | New layout |
+| `Esc` | Quit |
 
 ```bash
 python scripts/fetch_movingai.py

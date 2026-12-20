@@ -144,6 +144,7 @@ Set one end-to-end target from sense to act: camera exposure and transfer, perce
 - A status bar showing the planner used (CBS / LaCAM / hold), the plan version, replan latency and conflicts resolved.
 - A GIF of a wall appearing and the robots rerouting.
 - **Done when:** the frame rate stays steady while the planner runs at full CPU, and robots reroute smoothly around new walls.
+- **Built.** Frames with the planner process busy: 3.3 ms median, 17 ms worst; in-process planning stalled frames up to 237 ms, so the worker is the default. Two changes to the engine came with it: moving obstacles are kept apart from walls (`set_obstacles`, replaced every time the person moves), and a robot can be picked up and put down (`move_robot`; if it's mid-move, after that move). Temporary goals now also avoid articulation points, after Hypothesis found a stand-in parked in the only way out of a dead end. Not yet checked on a real display.
 
 ### M4 · Calibration and recorded-video replay
 - Camera calibration (lens distortion), and a homography from the corner markers using all marker corners with RANSAC.

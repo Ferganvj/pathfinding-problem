@@ -62,7 +62,9 @@ class Engine:
     def __init__(self, rows: int, cols: int, blocked: Set[Cell], robots: Dict[str, Cell], goals: Dict[str, Cell],
                  planner: Optional[Planner] = None, stability_gain: int = 3):
         self.rows, self.cols = rows, cols
-        self.blocked: Set[Cell] = set(blocked)
+        self.walls: Set[Cell] = set(blocked)                 # walls drawn or loaded
+        self.dynamic: Set[Cell] = set()                      # cells taken by moving obstacles (a person)
+        self.blocked: Set[Cell] = set(blocked)               # walls | dynamic: what robots must avoid
         self.pos: Dict[str, Cell] = dict(robots)
         self.goals: Dict[str, Cell] = dict(goals)          # the goals robots were given
         self.temp_goals: Dict[str, Cell] = {}               # stand-ins while a goal is cut off
@@ -89,23 +91,42 @@ class Engine:
     # --- events ---------------------------------------------------------------------
 
     def add_walls(self, cells: Sequence[Cell]) -> List[Cell]:
-        """Block cells. Cells under a robot, outside the grid or already blocked are skipped."""
-        added = [tuple(c) for c in cells if self._inside(c) and tuple(c) not in self.blocked
-                 and tuple(c) not in self.pos.values()]
+        """Block cells. Cells under a robot, outside the grid or already walls are skipped."""
+        added = list(dict.fromkeys(tuple(c) for c in cells if self._inside(c) and tuple(c) not in self.walls
+                                   and tuple(c) not in self.pos.values()))
         if added:
-            self.blocked |= set(added)
+            self.walls |= set(added)
+            self.blocked = self.walls | self.dynamic
             self._map_changed()
             self._event("add_walls", cells=[list(c) for c in added])
         return added
 
     def remove_walls(self, cells: Sequence[Cell]) -> List[Cell]:
-        removed = [tuple(c) for c in cells if tuple(c) in self.blocked]
+        removed = list(dict.fromkeys(tuple(c) for c in cells if tuple(c) in self.walls))
         if removed:
-            self.blocked -= set(removed)
+            self.walls -= set(removed)
+            self.blocked = self.walls | self.dynamic
             self._map_changed()
             self._try_improve = True
             self._event("remove_walls", cells=[list(c) for c in removed])
         return removed
+
+    def set_obstacles(self, cells: Sequence[Cell]) -> Set[Cell]:
+        """Replace the moving-obstacle cells (for example where a person is). Cells under a robot are skipped.
+
+        Unlike walls these come and go every few steps; robots treat them as blocked
+        while they last.
+        """
+        new = {tuple(c) for c in cells if self._inside(c) and tuple(c) not in self.pos.values()}
+        if new != self.dynamic:
+            freed = bool(self.dynamic - new)
+            self.dynamic = new
+            self.blocked = self.walls | self.dynamic
+            self._map_changed()
+            if freed:
+                self._try_improve = True
+            self._event("obstacles", cells=sorted([list(c) for c in new]))
+        return new
 
     def set_goal(self, robot: str, cell: Cell) -> bool:
         """Give a robot a new goal. Refused for a blocked cell or another robot's goal."""
@@ -184,10 +205,11 @@ class Engine:
     def effective_goals(self) -> Dict[str, Cell]:
         """Each robot's goal, or its temporary goal while the real one can't be reached."""
         grid = Grid(self.rows, self.cols, self.blocked)
+        area = self._areas()
         reachable = {}
         for r in self.pos:
             g = self.goals[r]
-            reachable[r] = g not in self.blocked and self.pos[r] in distances_to(grid, g)
+            reachable[r] = g not in self.blocked and area.get(g) is not None and area.get(g) == area.get(self.pos[r])
         taken = {self.goals[r] for r in self.pos if reachable[r]}
         for r in list(self.temp_goals):
             if reachable[r]:
@@ -202,6 +224,10 @@ class Engine:
             # Keep a stand-in while the map is unchanged (so robots don't wander); pick
             # again after any map change, so an old choice can't end up blocking others.
             keep = self.temp_goals.get(r)
+            if keep is not None and keep not in taken and self._temp_map_version.get(r) == self.map_version:
+                taken.add(keep)                              # same map: the stand-in is still reachable
+                out[r] = keep
+                continue
             ok_cells = distances_to(grid, self.pos[r])
             if (keep is None or keep not in ok_cells or keep in taken
                     or self._temp_map_version.get(r) != self.map_version):
@@ -214,16 +240,44 @@ class Engine:
             out[r] = keep
         return out
 
-    def _temporary_goal(self, grid: Grid, robot: str, reachable: Dict[Cell, int], taken: Set[Cell]) -> Cell:
-        """Nearest reachable free cell that isn't taken and isn't in a narrow corridor (if possible).
+    def _areas(self) -> Dict[Cell, int]:
+        """Label each free cell with its connected area. Cached until the map changes."""
+        if getattr(self, "_areas_version", None) != self.map_version:
+            labels: Dict[Cell, int] = {}
+            n = 0
+            for y in range(self.rows):
+                for x in range(self.cols):
+                    if (x, y) in self.blocked or (x, y) in labels:
+                        continue
+                    labels[(x, y)] = n
+                    q = deque([(x, y)])
+                    while q:
+                        cx, cy = q.popleft()
+                        for c in ((cx + 1, cy), (cx - 1, cy), (cx, cy + 1), (cx, cy - 1)):
+                            if 0 <= c[0] < self.cols and 0 <= c[1] < self.rows and c not in self.blocked \
+                                    and c not in labels:
+                                labels[c] = n
+                                q.append(c)
+                    n += 1
+            self._area_labels, self._areas_version = labels, self.map_version
+        return self._area_labels
 
-        "Not in a narrow corridor" means at least 3 open sides, so a parked robot
-        can't seal off a dead end or a one-cell passage. Ties go to the lowest (x, y).
+    def _temporary_goal(self, grid: Grid, robot: str, reachable: Dict[Cell, int], taken: Set[Cell]) -> Cell:
+        """Nearest reachable free cell that isn't taken and where a parked robot is out of the way.
+
+        First choice: at least 3 open sides (not in a corridor or a dead end) and not a
+        cell that cuts the map in two (an articulation point, such as the only way out
+        of a dead end). Then any cell with 3 open sides, then any free cell. Ties go to
+        the lowest (x, y).
         """
         def open_sides(c):
             x, y = c
             return sum(grid.is_free(n) for n in ((x + 1, y), (x - 1, y), (x, y + 1), (x, y - 1)))
+        cuts = self._cut_cells()
         order = sorted(reachable, key=lambda c: (reachable[c], c))
+        for c in order:
+            if c not in taken and open_sides(c) >= 3 and c not in cuts:
+                return c
         for c in order:
             if c not in taken and open_sides(c) >= 3:
                 return c
@@ -231,6 +285,49 @@ class Engine:
             if c not in taken:
                 return c
         return self.pos[robot]
+
+    def _cut_cells(self) -> Set[Cell]:
+        """Articulation points of the free cells (Tarjan, iterative). Cached until the map changes."""
+        if getattr(self, "_cuts_version", None) == self.map_version:
+            return self._cuts
+        free = lambda c: 0 <= c[0] < self.cols and 0 <= c[1] < self.rows and c not in self.blocked
+        nbrs = lambda c: [n for n in ((c[0] + 1, c[1]), (c[0] - 1, c[1]), (c[0], c[1] + 1), (c[0], c[1] - 1))
+                          if free(n)]
+        disc: Dict[Cell, int] = {}
+        low: Dict[Cell, int] = {}
+        cuts: Set[Cell] = set()
+        t = 0
+        for y in range(self.rows):
+            for x in range(self.cols):
+                root = (x, y)
+                if not free(root) or root in disc:
+                    continue
+                disc[root] = low[root] = t; t += 1
+                children = 0
+                stack = [(root, None, iter(nbrs(root)))]
+                while stack:
+                    c, parent, it = stack[-1]
+                    n = next(it, None)
+                    if n is None:
+                        stack.pop()
+                        if parent is not None:
+                            low[parent] = min(low[parent], low[c])
+                            if parent != root and low[c] >= disc[parent]:
+                                cuts.add(parent)
+                        continue
+                    if n == parent:
+                        continue
+                    if n in disc:
+                        low[c] = min(low[c], disc[n])
+                    else:
+                        disc[n] = low[n] = t; t += 1
+                        if c == root:
+                            children += 1
+                        stack.append((n, c, iter(nbrs(n))))
+                if children > 1:
+                    cuts.add(root)
+        self._cuts, self._cuts_version = cuts, self.map_version
+        return cuts
 
     # --- internals ---------------------------------------------------------------------
 
@@ -353,6 +450,10 @@ class Engine:
                     eng.set_goal(e["robot"], tup(e["cell"]))
                 elif e["kind"] == "delay":
                     eng.delay(e["robot"], e["ticks"])
+                elif e["kind"] == "obstacles":
+                    eng.set_obstacles([tup(c) for c in e["cells"]])
+                elif e["kind"] == "move_robot":
+                    eng.move_robot(e["robot"], tup(e["cell"]))
             eng.tick()
         return eng
 
