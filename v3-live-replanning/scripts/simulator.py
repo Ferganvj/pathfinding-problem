@@ -26,6 +26,7 @@ def main() -> None:
     ap.add_argument("--cols", type=int, default=22)
     ap.add_argument("--seed", type=int, default=6)
     ap.add_argument("--person", action="store_true", help="start with a person walking across")
+    ap.add_argument("--map", help="floor-plan image: dark pixels become walls, stretched over --cols × --rows")
     ap.add_argument("--budget-ms", type=float, default=100, help="planner time per job")
     ap.add_argument("--in-process", action="store_true", help="plan in this process instead of a worker")
     ap.add_argument("--fps", type=int, default=60)
@@ -39,8 +40,12 @@ def main() -> None:
     from sim.app import Settings, SimApp
     from sim.draw import H, W, Renderer
 
+    walls = None
+    if args.map:
+        from perception.floorplan import load_floorplan
+        walls = frozenset(load_floorplan(args.map, args.cols, args.rows))
     settings = Settings(rows=args.rows, cols=args.cols, robots=args.robots, seed=args.seed,
-                        person=args.person, budget_s=args.budget_ms / 1000)
+                        person=args.person, budget_s=args.budget_ms / 1000, walls=walls)
     worker = None
     if args.in_process:
         planner = default_planner(settings.budget_s)

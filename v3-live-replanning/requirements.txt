@@ -1,0 +1,5 @@
+# Tested with pygame 2.6.1, numpy 2.5.0, opencv-python-headless 5.1.0.95, Pillow 12.2.0 on Python 3.12.
+pygame>=2.5
+numpy>=2.0
+opencv-python-headless>=4.8
+Pillow>=10

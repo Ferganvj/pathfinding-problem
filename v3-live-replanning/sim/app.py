@@ -14,11 +14,12 @@ from __future__ import annotations
 import random
 from collections import deque
 from dataclasses import dataclass, field
-from typing import Deque, Dict, List, Optional, Set, Tuple
+from typing import Deque, Dict, FrozenSet, List, Optional, Set, Tuple
 
 from engine import LiveEngine, deterministic_planner
 from engine.executor import next_move
-from planner import make_grid
+from planner import Grid, make_grid
+from planner.grid import free_regions
 
 from .person import ScriptedPerson
 
@@ -45,6 +46,7 @@ class Settings:
     horizon: int = 1                # cut steps added for planning time
     person: bool = False
     person_step_ticks: int = 4
+    walls: Optional[FrozenSet[Cell]] = None   # a fixed map (e.g. from a floor-plan image) instead of a random one
 
 
 class SimApp:
@@ -59,9 +61,16 @@ class SimApp:
     def reset(self, seed: int) -> None:
         st = self.settings
         st.seed = seed
-        grid = make_grid(st.rows, st.cols, st.density, seed)
+        if st.walls is not None:
+            grid = Grid(st.rows, st.cols, set(st.walls))
+            area = sorted(max(free_regions(grid), key=len, default=set()))   # robots only where they can all meet
+        else:
+            grid = make_grid(st.rows, st.cols, st.density, seed)
+            area = grid.free_cells()
         rng = random.Random(seed)
-        cells = rng.sample(grid.free_cells(), 2 * st.robots)
+        if len(area) < 2 * st.robots:
+            raise ValueError(f"only {len(area)} connected free cells for {st.robots} robots and their goals")
+        cells = rng.sample(area, 2 * st.robots)
         self.ids = [f"A{i + 1}" for i in range(st.robots)]
         planner = self._planner_given or deterministic_planner(2000)
         self.engine = LiveEngine(st.rows, st.cols, set(grid.blocked), dict(zip(self.ids, cells[:st.robots])),

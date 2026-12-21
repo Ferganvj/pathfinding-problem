@@ -69,7 +69,35 @@ So far the window has only been run headless (in the tests and for the GIF), not
 
 **Known limit found while testing:** Hypothesis found a 6×8 layout with 8 robots that has a solution, but one robot must leave a one-cell-wide corridor and come back after two others are in. Neither planner finds that plan within a minute, so the robots hold safely and wait. A test keeps that layout so the behaviour can't change unnoticed. Layouts like this turn up in about 1 of 1,000 random sequences, and which ones Hypothesis generates depends on how the tests are invoked, so the random tests used to pass or fail by luck. They now allow such layouts (see M2a's tests above). Finding such plans needs a faster LaCAM (a compiled version) or a planner that reasons about corridors; neither is planned yet.
 
-Next is M4: calibration and recorded-video replay.
+**M4 is done:** calibration, perception and recorded-video replay ([perception/](perception/), [sources/](sources/), [world/](world/)).
+
+![The camera view with detected obstacles, and three virtual robots replanning around them](docs/v3-perception.gif)
+
+There is no camera yet, so everything here is tested on rendered frames. A small ray-caster ([perception/synth.py](perception/synth.py)) renders the tabletop through a realistic lens (a tilted, off-centre camera with barrel distortion), with sensor noise and lighting drift, so the truth is known exactly. That is a test bench, not a claim about real footage: real clips replace it as regression tests in M5.
+
+- **Lens calibration** with a printed ChArUco board ([perception/calibrate.py](perception/calibrate.py)). In the tests, the recovered lens model puts points on the table within 2 mm of where they really are.
+- **Table pose** from the four corner markers, using every marker corner with RANSAC, so one misread marker is outvoted. Three of the four markers are enough. The pose stays locked while it moves less than a pixel, so noise doesn't shake the map, and a camera that really moved is followed after 3 frames.
+- **Top-down view** of the grid in one remap, lens distortion included.
+- **Obstacles** are found by comparing with a photo of the empty table, not by adaptive background subtraction, which slowly learns a box that stays put. Overall brightness is normalised first, so slow lighting drift doesn't read as obstacles. Any sliver of change blocks a cell: a 22 mm box over a grid corner blocks all four cells. The reference is only refreshed after checking the table is still empty apart from lighting.
+- **Robots** carry an ArUco marker on top. Their position is found where the marker's ray meets the plane at the robot's height (parallax correction): within 2 mm in the tests, against more than 15 mm of error near the edge of the view without the correction. Robots are masked out, so they never count as obstacles.
+- **Not knowing is a state.** Cells where something is moving (a hand) are UNKNOWN, not BLOCKED. Every cell starts UNKNOWN, blocks after 2 frames and frees after 10 (about 70 ms and 330 ms at 30 fps): a missed obstacle can cause a collision, a false one only a detour. A robot whose marker disappears makes the cells around it UNKNOWN, and if fewer than three corner markers are visible, the whole snapshot is unhealthy.
+- **Into the engine** ([world/sync.py](world/sync.py)). BLOCKED cells become walls, UNKNOWN cells temporary obstacles, robots the camera sees become obstacles for the engine's virtual robots, and a robot whose cell turns BLOCKED or UNKNOWN stops. An unhealthy snapshot, or none for 0.5 s, stops every robot.
+- **Obstacle inflation** is computed from robot size, speed and latency (`inflation_cells`), but switched off by default: the right value depends on the real robots and the measured camera latency, so it is set in M5.
+- **Latency,** replaying the rendered session at 1280×720 on this laptop ([scripts/replay.py](scripts/replay.py)): perception takes 18.5 ms per frame (median; 21 ms p95), and an engine tick with planning 0.1 ms (3 robots on 12×8). A box put down by hand is BLOCKED 230–300 ms later; most of that is waiting for the hand to clear, then 3 frames of UNKNOWN and 2 to block. The camera's own exposure and transfer time can't be measured without a camera.
+- **Session logging** ([perception/logger.py](perception/logger.py), [scripts/record_session.py](scripts/record_session.py)): frames, timestamps and metadata (lighting, camera settings, which calibration), ready for replay now and as training data for M7. Sessions go to `data/`, which git ignores. Not yet run against a real camera.
+- **Floor plans:** `python scripts/simulator.py --map plan.png` turns dark pixels into walls. Images are size-checked before they are decoded.
+- **Tests:**
+  - [tests/test_perception.py](tests/test_perception.py) runs a scripted session frame by frame: robots put down, a box placed by hand, lighting dimming by 15 %, a hand hiding a robot, a tall box placed, the first box taken away, and two corner markers covered. It checks that no cell under a box is ever reported free, no empty cell is reported blocked, robots are within 3 mm, a hidden robot's cell is UNKNOWN and the pose loss is reported. It runs again after a round trip through a compressed (MJPG) video file, where about 2 % of marker detections drop; those frames must still be safe.
+  - An end-to-end test drives three virtual robots from the same frames. They must never start a move into a cell the camera reports BLOCKED or UNKNOWN, must stop while the pose is lost, and must arrive. With the sync changed to ignore UNKNOWN cells, the test fails.
+  - [tests/test_world_sync.py](tests/test_world_sync.py) and [tests/test_rig_tools.py](tests/test_rig_tools.py) cover the sync rules, logging, floor plans and the calibration tool from printed board to reference photo.
+
+**Known limits of the classical pipeline:**
+- An obstacle must differ in colour from the table. A box close to the table's colour can be missed; that is part of what M7's learned model is for.
+- Shadows are not modelled by the renderer, so how often a robot's or a hand's shadow registers as an obstacle is untested. Lightness counts half in the comparison to make that less likely.
+- A lamp switched on at one side changes brightness unevenly, which reads as obstacles until the reference is retaken on an empty table.
+- Tall objects also block cells just behind them as seen from the camera. That's on the safe side.
+
+Next is M5: the live camera, with virtual robots drawn over the video.
 
 ## Run
 
@@ -78,6 +106,8 @@ From this folder, with the repository's venv active:
 ```bash
 pip install -r requirements-dev.txt
 ```
+
+`requirements.txt` lists what v3 itself needs (pygame, numpy, OpenCV without its GUI, Pillow); the dev file adds the test tools.
 
 ```bash
 python -m pytest tests
@@ -102,6 +132,18 @@ Opens the simulator. Options: `--robots 8`, `--rows`, `--cols`, `--seed`, `--per
 | `R` | Restart the same layout |
 | `N` | New layout |
 | `Esc` | Quit |
+
+```bash
+python scripts/replay.py --synthetic
+```
+
+Runs the rendered session through perception and the engine, and prints the time each stage takes. For a real clip: `python scripts/replay.py clip.avi --camera camera.json --reference reference.png --robots "0,4>11,4; 5,0>5,7"`.
+
+```bash
+python scripts/calibrate.py board --out board.png
+```
+
+Setting up a real rig: `board` and `markers` write the sheets to print, `camera --images photos/` calibrates the lens, `table` writes the table spec to edit, and `reference clip/ --camera camera.json` takes the empty-table photo. `python scripts/record_session.py --device 0` records a session. `scripts/record_perception.py` re-records the perception GIF.
 
 ```bash
 python scripts/fetch_movingai.py

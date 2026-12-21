@@ -158,6 +158,7 @@ Set one end-to-end target from sense to act: camera exposure and transfer, perce
 - **Start logging data now**, with metadata for session, lighting and camera settings, so M7 has training data.
 - Image-file floor plans as a small extra.
 - **Done when:** recorded clips produce the expected grids frame by frame in tests, and the end-to-end latency is measured.
+- **Built.** No camera yet, so the clips are rendered by a small ray-caster with a realistic lens, noise and lighting drift, and generated when the tests run: no Git LFS needed. The session test passes frame by frame on raw frames and after an MJPG round trip. Pose from the corner markers uses `solvePnPRansac` (IPPE) on all marker corners, which gives the homography plus the pose that parallax correction needs. A cell with any sliver of change is occupied (no ambiguous band), so small obstacles over grid corners block every cell they touch. Snapshots reach the engine through `world/sync.py` (BLOCKED → walls, UNKNOWN → temporary obstacles, unhealthy or stale → all stop). Measured processing latency: about 19 ms per 1280×720 frame; a placed box is BLOCKED 230–300 ms after it is put down. Inflation is computed but left at zero until real robots and the camera's latency are measured (M5). Session logging and floor-plan images are in; logging is untested with a real camera.
 
 ### M5 · Live camera, virtual robots
 - An overhead webcam above a table, with exposure, white balance and focus locked.
