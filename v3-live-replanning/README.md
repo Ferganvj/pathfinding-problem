@@ -103,7 +103,7 @@ There is no camera yet, so everything here is tested on rendered frames. A small
 - **Virtual table** ([sources/virtual.py](sources/virtual.py)): the same interface, rendering about 30 frames a second, with an optional delay to stand in for a camera's exposure and transfer time.
 - **The live loop** ([live/app.py](live/app.py)). A perception thread turns the newest frame into a snapshot. The main loop applies it, ticks the engine 10 times a second with the planner in its own process, and gives robots new goals when they arrive. It measures how long each reroute takes, from the capture of the frame that showed a new obstacle to the new plan taking effect.
 - **The window** (`python scripts/live.py --virtual`, or `--device 0 --camera camera.json` with a camera) looks like the GIF above, with live status: camera frame rate, frame age, perception time and the last reroute time. B takes the reference photo, and goals can be dragged on the map. On the virtual table, a click puts a box down, holding H moves a hand, C covers two corner markers and L dims the light.
-- **Measured on the virtual table** (4 robots, 3–5 ticks per cell, a 60 ms simulated camera delay, a box dropped onto a route every 2.5 s for a minute): perception took 18 ms per frame (median), and frames were 98 ms old when used (median). From the camera seeing a new box to the new plan taking effect took 606 ms (median; 672 ms worst). Most of that is waiting: the replan starts where all robots stop, so robots first finish the moves they have started. Then one tick goes to submitting the job and one to collecting the result. The planning itself takes a few milliseconds. Robots never enter the blocked cell meanwhile.
+- **Measured on the virtual table** (4 robots, 3–5 ticks per cell, a 60 ms simulated camera delay, a box dropped onto a route every 2.5 s for a minute): perception took 18 ms per frame (median), and frames were 98 ms old when used (median). Reroute times per mode are in *Switchable replanning* below.
 - **Camera latency tool** ([scripts/measure_latency.py](scripts/measure_latency.py)). It flips a patch on screen between black and white and times how long the camera takes to show each flip. That covers the part of the loop rendered frames can't: exposure, transfer and the driver. It's tested on synthetic data only.
 - **Tests** ([tests/test_live_app.py](tests/test_live_app.py), [tests/test_camera.py](tests/test_camera.py)) step the loop frame by frame on the virtual table:
   - Cells start UNKNOWN, and robots wait until the table has been seen.
@@ -115,7 +115,26 @@ There is no camera yet, so everything here is tested on rendered frames. A small
 
 **Still to do for M5,** with a camera: run the checks above on the real table and measure the real latency end to end. The scripts are ready: [scripts/calibrate.py](scripts/calibrate.py) for the rig, [scripts/measure_latency.py](scripts/measure_latency.py) for the camera, and [scripts/record_session.py](scripts/record_session.py) for the first real regression clips.
 
-**Known limit:** reroutes wait for moves already under way, so a slow robot adds up to one move's time to every reroute. Giving each robot its own cut point, as in Hönig et al. 2019, would shorten that. So would collecting the planner's result between engine ticks instead of on the next one.
+**Switchable replanning.** Two engine features change how a reroute happens. Both can be chosen at start (`--cut`, `--no-eager`, `--horizon`) and switched while running (K and E, in the live window and the simulator):
+
+- **Commit cut** (`--cut per-robot|shared`). *Shared*, the M2b behaviour, picks one cut step for all robots. When a robot's committed steps cross the new obstacle, every robot first finishes its current move and stops. *Per-robot* (closer to Hönig et al. 2019) gives each robot its own cut. A robot commits up to `--horizon` steps of its route, stopping short of any newly blocked cell. Commits are then cut back until no committed move waits on one that isn't, which keeps the joined plan deadlock-free. Robots the change doesn't touch keep moving while the planner works.
+- **Eager planning** (`--no-eager` turns it off). The engine also plans between ticks: a map change is sent to the planner the frame it arrives, and a result is used the frame it lands, instead of waiting for the next 10 Hz tick each time. Robots still only move on ticks. These calls are recorded, so replays stay exact.
+
+Same setup as above, one minute per mode, 8–11 reroutes each (single runs, so the tails are rough):
+
+| Mode | Seen → new plan (median) | p95 | Waiting at a cut, per robot | Goals reached |
+|---|---|---|---|---|
+| Shared cut, ticks only (M2b) | 573 ms | 689 ms | 1.9 s | 43 |
+| Shared cut, eager | 369 ms | 574 ms | 1.4 s | 46 |
+| Per-robot cut, ticks only | 374 ms | 627 ms | 1.5 s | 44 |
+| **Per-robot cut, eager** (default) | **112 ms** | **332 ms** | **0.1 s** | **53** |
+
+The engine's own default stays *shared, ticks only*, as the reference behaviour; the live window and the simulator start in *per-robot, eager*. The random-sequence tests draw the cut mode at random and also switch it and call the between-tick planning mid-run, so every combination is checked against the same rules.
+
+*Found while building this:* two real bugs, both fixed outright.
+
+- **LaCAM ran past its budget.** It ran a breadth-first search from every goal twice before checking the clock: once to confirm goals are reachable and once for its distance tables. The one-shot `solve_lacam` also started its clock only after that set-up. With 60 robots it took up to 56 ms on a 20 ms budget, and a timing test failed. The tables are now computed once, the search is faster, and the clock starts first: LaCAM now answers within 2 ms of its budget. CBS shares the same tables. The live system's fallback chain always started its clock first, so it wasn't affected. The benchmark tables above predate this speed-up and weren't re-run.
+- **A moving robot's step.** For a robot in the middle of a move, the engine took the move's start step from `progress`. When the plan waits before that move, that is too early, so a cut could place the robot a few steps behind where it was. It now uses the step the move ends on. The shared cut had the same flaw. With a delayed planner, as in the live window, it failed 1 run in 180 on the replan test layouts, and 0 after the fix.
 
 ## Run
 
@@ -161,7 +180,7 @@ Runs the rendered session through perception and the engine, and prints the time
 python scripts/live.py --virtual
 ```
 
-The live window on the virtual table (no camera needed). With a calibrated camera: `python scripts/live.py --device 0 --camera camera.json`. `python scripts/measure_latency.py --device 0` measures the camera's own delay. For a real clip: `python scripts/replay.py clip.avi --camera camera.json --reference reference.png --robots "0,4>11,4; 5,0>5,7"`.
+The live window on the virtual table (no camera needed). With a calibrated camera: `python scripts/live.py --device 0 --camera camera.json`; a phone running an IP-camera app works too, with its stream URL as `--device`. `--cut shared --no-eager` starts in the M2b replanning mode. `python scripts/measure_latency.py --device 0` measures the camera's own delay. For a real clip: `python scripts/replay.py clip.avi --camera camera.json --reference reference.png --robots "0,4>11,4; 5,0>5,7"`.
 
 ```bash
 python scripts/calibrate.py board --out board.png

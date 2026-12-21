@@ -454,6 +454,10 @@ class Engine:
                     eng.set_obstacles([tup(c) for c in e["cells"]])
                 elif e["kind"] == "move_robot":
                     eng.move_robot(e["robot"], tup(e["cell"]))
+                elif e["kind"] == "service":
+                    eng.service()
+                elif e["kind"] == "cut_mode":
+                    eng.cut_mode = e["mode"]
             eng.tick()
         return eng
 

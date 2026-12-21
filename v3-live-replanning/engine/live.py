@@ -15,6 +15,17 @@ Differences from the synchronous `Engine` (M2a):
   step no robot has started yet, plus `horizon` steps for planning time. If a
   committed move would enter a newly blocked cell, robots instead finish their
   current moves, stop, and the new plan starts from where they are.
+- Two switchable features make reroutes faster; both default off, so the
+  behaviour above is the reference:
+  - `cut="per-robot"`: each robot gets its own cut step (closer to Hönig et al.'s
+    Algorithm 2). A robot commits up to `horizon` steps of its own route, stopping
+    short of any newly blocked cell, and the commits are cut back until no
+    committed move waits on one that isn't. Robots the change doesn't touch keep
+    moving while the planner works, and nobody has to wait for a slow robot to
+    catch up to a shared step first.
+  - `service()`: call it between ticks to process map changes, submit planner
+    jobs and use their results straight away instead of on the next tick. Calls
+    that change anything are recorded, so replays stay exact.
 - The planner is either a function (synchronous, as in M2a) or an object with
   `submit()` and `poll()`, such as `PlannerWorker` (a separate process). Only one
   job runs at a time; changes that arrive meanwhile are checked when its result
@@ -43,6 +54,7 @@ class _Cut:
     blocked: frozenset
     improving: bool = False
     old_cost: int = 0
+    ks: Optional[Dict[str, int]] = None   # per-robot cut steps (cut="per-robot"); k is then their maximum
 
 
 def _is_async(planner) -> bool:
@@ -52,10 +64,11 @@ def _is_async(planner) -> bool:
 class LiveEngine(Engine):
     def __init__(self, rows: int, cols: int, blocked: Set[Cell], robots: Dict[str, Cell], goals: Dict[str, Cell],
                  planner=None, stability_gain: int = 3, speeds: Optional[Dict[str, int]] = None,
-                 horizon: int = 0, watchdog_ticks: int = 60):
+                 horizon: int = 0, watchdog_ticks: int = 60, cut: str = "shared"):
         super().__init__(rows, cols, blocked, robots, goals, planner=planner, stability_gain=stability_gain)
         self.speeds = {r: max(1, int((speeds or {}).get(r, 1))) for r in self.pos}
         self.horizon = horizon
+        self.cut_mode = cut                                          # "shared" or "per-robot"; may change any time
         self.plan_paths: Optional[Dict[str, List[Cell]]] = None    # the plan, synchronous, from its origin
         self.progress: Dict[str, int] = {r: 0 for r in self.pos}   # steps of the plan each robot has done
         self.moving: Dict[str, Tuple[int, int, Cell]] = {}          # robot -> (step, ticks left, target)
@@ -75,7 +88,9 @@ class LiveEngine(Engine):
         self.last_result: Optional[PlanResult] = None                # the plan robots are following
         self._deferred: Dict[str, Cell] = {}                         # robot moves waiting for a step to finish
         self.moved_robots: List[Tuple[int, str, Cell]] = []          # (tick, robot, cell) of moves done
-        self.record.update({"engine": "live", "speeds": dict(self.speeds), "horizon": horizon,
+        self._between: Optional[Tuple[bool, str, str]] = None        # what service() did since the last tick
+        self.waiting_ticks = 0                                       # robot-ticks spent waiting at a cut
+        self.record.update({"engine": "live", "speeds": dict(self.speeds), "horizon": horizon, "cut": cut,
                             "mode": "async" if _is_async(self.planner) else "sync"})
 
     # --- events ---------------------------------------------------------------------
@@ -133,12 +148,56 @@ class LiveEngine(Engine):
 
     # --- the step ---------------------------------------------------------------------
 
+    @property
+    def cut_mode(self) -> str:
+        return self._cut_mode
+
+    @cut_mode.setter
+    def cut_mode(self, mode: str) -> None:
+        if mode not in ("shared", "per-robot"):
+            raise ValueError(f"cut must be 'shared' or 'per-robot', not {mode!r}")
+        if getattr(self, "_cut_mode", mode) != mode and hasattr(self, "record"):
+            self._event("cut_mode", mode=mode)
+        self._cut_mode = mode
+
     def tick(self) -> StepReport:
         goals = self.effective_goals()
-        status, message, replanned = "following", "", False
+        status, message, replanned, _ = self._plan_phase(goals)
+        if self._between is not None:                              # service() ran since the last tick
+            b_replanned, b_status, b_message = self._between
+            self._between = None
+            if b_replanned or (b_status in ("no plan", "rejected") and status in ("following", "kept", "planning")):
+                replanned = replanned or b_replanned
+                if not replanned or status in ("following", "kept", "planning"):
+                    status, message = b_status, b_message or message
+        report = self._step(replanned, status, message)
+        self.history.append(report)
+        self.tick_no += 1
+        return report
+
+    def service(self) -> bool:
+        """Between ticks: handle map changes, submit a planner job, use a finished result.
+
+        Robots still only move on ticks; this only stops planning from waiting for
+        one. Returns True if anything changed (such calls are recorded for replay).
+        """
+        goals = self.effective_goals()
+        was = (self._pending, self._cut, self.plan_version, self._dirty, self.worker_restarts)
+        status, message, replanned, acted = self._plan_phase(goals)
+        if not acted and was == (self._pending, self._cut, self.plan_version, self._dirty, self.worker_restarts):
+            return False
+        self._event("service")
+        if replanned or status in ("no plan", "rejected") or self._between is None:
+            self._between = (replanned or bool(self._between and self._between[0]), status, message)
+        return True
+
+    def _plan_phase(self, goals) -> Tuple[str, str, bool, bool]:
+        """Map changes, planner jobs and results. Returns (status, message, replanned, acted)."""
+        status, message, replanned, acted = "following", "", False, False
 
         if self._dirty:
             self._dirty = False
+            acted = True
             if self.plan_paths is not None and not self._plan_still_valid(goals):
                 self._invalidate()
             elif self.plan_paths is not None and self._cut is None:
@@ -148,8 +207,10 @@ class LiveEngine(Engine):
         if self._pending is not None:
             got = self._poll()
             if got is not None:
+                acted = True
                 replanned, status, message = self._apply(*got, goals)
             elif self.planner_overrun():
+                acted = True
                 self.planner.restart()
                 self.worker_restarts += 1
                 self._pending = None
@@ -173,17 +234,20 @@ class LiveEngine(Engine):
                             self._failed_key = key
                     else:
                         status = "planning"
-
-        report = self._step(replanned, status, message)
-        self.history.append(report)
-        self.tick_no += 1
-        return report
+        return status, message, replanned, acted
 
     # --- planning ---------------------------------------------------------------------
 
+    def _committed(self, r: str) -> int:
+        """The plan step a robot is at or committed to: the end of the move under way.
+
+        Not progress + 1: progress only advances when a move ends, so a robot whose
+        plan waits before its current move is further along than that."""
+        return self.moving[r][0] + 1 if r in self.moving else self.progress[r]
+
     def _plan_still_valid(self, goals) -> bool:
         for r, p in self.plan_paths.items():
-            start = self.progress[r] + (1 if r in self.moving else 0)
+            start = self._committed(r)
             if p[-1] != goals[r]:
                 return False
             if any(c in self.blocked for c in p[start + 1:]):
@@ -197,7 +261,7 @@ class LiveEngine(Engine):
         self._failed_key = None
         self._replan = True
         if self.plan_paths is not None:
-            self.limit = {r: self.progress[r] + (1 if r in self.moving else 0) for r in self.pos}
+            self.limit = {r: self._committed(r) for r in self.pos}
 
     def _make_cut(self, goals) -> Optional[_Cut]:
         improving = self.plan_paths is not None and self._try_improve and self.limit is None
@@ -209,7 +273,9 @@ class LiveEngine(Engine):
                 return None
             self._drain = False
             return _Cut(None, dict(self.pos), **snapshot)
-        k_min = max(self.progress[r] + (1 if r in self.moving else 0) for r in self.pos)
+        if self.cut_mode == "per-robot":
+            return self._robot_cut(goals, improving, snapshot)
+        k_min = max(self._committed(r) for r in self.pos)
         for k in sorted({k_min + self.horizon, k_min}, reverse=True):
             if self._prefix_free(k):
                 config = {r: at(p, k) for r, p in self.plan_paths.items()}
@@ -223,9 +289,66 @@ class LiveEngine(Engine):
         self.limit = {r: self.progress[r] for r in self.pos}
         return None if self.moving else self._make_cut(goals)
 
+    def _robot_cut(self, goals, improving, snapshot) -> Optional[_Cut]:
+        """Each robot's own cut step: up to `horizon` steps ahead, short of blocked
+        cells, then cut back until no committed move depends on an uncommitted one."""
+        paths = self.plan_paths
+        lo = {r: self._committed(r) for r in self.pos}
+        if any(at(paths[r], lo[r]) in self.blocked for r in paths):
+            self._drain = True                                     # a move under way ends in a blocked cell
+            self.limit = {r: self.progress[r] for r in self.pos}
+            return None if self.moving else self._make_cut(goals)
+        ks = {}
+        for r, p in paths.items():
+            k = lo[r]
+            for t in range(lo[r] + 1, lo[r] + self.horizon + 1):
+                if at(p, t) in self.blocked:
+                    break
+                k = t
+            ks[r] = k
+        changed = True
+        while changed:                                             # shrink only: ends at lo at worst
+            changed = False
+            for j in sorted(paths):
+                for s in range(lo[j], ks[j]):
+                    need = self.deps.get((j, s))
+                    if need and any(n > ks[r] for r, n in need.items()):
+                        ks[j] = s
+                        changed = True
+                        break
+        config = {r: at(paths[r], ks[r]) for r in paths}
+        if len(set(config.values())) < len(config):                # can't happen; drain rather than guess
+            self._drain = True
+            self.limit = {r: self.progress[r] for r in self.pos}
+            return None if self.moving else self._make_cut(goals)
+        old = self._cost_from_ks(ks) if improving else 0
+        if improving and old - self._lower_bound_from(config, goals) < self.stability_gain:
+            self._try_improve = False
+            return None
+        self.limit = dict(ks)
+        return _Cut(max(ks.values()), config, improving=improving, old_cost=old, ks=ks, **snapshot)
+
+    def _cut_prefix_free(self, cut: _Cut) -> bool:
+        if cut.ks is None:
+            return self._prefix_free(cut.k)
+        for r, p in self.plan_paths.items():
+            start = self._committed(r)
+            if any(at(p, t) in self.blocked for t in range(start + 1, cut.ks[r] + 1)):
+                return False
+        return True
+
+    def _cost_from_ks(self, ks) -> int:
+        total = 0
+        for r, p in self.plan_paths.items():
+            last = len(p) - 1
+            while last > 0 and p[last] == p[last - 1]:
+                last -= 1
+            total += max(0, last - ks[r])
+        return total
+
     def _prefix_free(self, k: int) -> bool:
         for r, p in self.plan_paths.items():
-            start = self.progress[r] + (1 if r in self.moving else 0)
+            start = self._committed(r)
             if any(at(p, t) in self.blocked for t in range(start + 1, k + 1)):
                 return False
         return True
@@ -297,7 +420,7 @@ class LiveEngine(Engine):
                 return False, "rejected", own[0]
             return False, "rejected", own[0]
         now = plan_problems(r.paths, cut.config, goals, self.rows, self.cols, self.blocked)
-        if now or (cut.k is not None and not self._prefix_free(cut.k)):
+        if now or (cut.k is not None and not self._cut_prefix_free(cut)):
             self.stale_results += 1                               # the map or goals changed meanwhile
             self._cut = None
             if self.plan_paths is not None and not self._plan_still_valid(goals):
@@ -317,7 +440,8 @@ class LiveEngine(Engine):
             joined = {}
             for rid, new in r.paths.items():
                 old = self.plan_paths[rid]
-                joined[rid] = [at(old, t) for t in range(cut.k + 1)] + list(new[1:])
+                kr = cut.k if cut.ks is None else cut.ks[rid]       # per-robot: wait at own cut until step k
+                joined[rid] = [at(old, t) for t in range(kr + 1)] + [at(old, kr)] * (cut.k - kr) + list(new[1:])
             low = min(self.progress.values())                       # drop steps every robot has done
             self.plan_paths = {rid: p[low:] for rid, p in joined.items()}
             self.progress = {rid: n - low for rid, n in self.progress.items()}
@@ -364,6 +488,7 @@ class LiveEngine(Engine):
                 continue
             if self.limit is not None and k >= self.limit[r]:
                 waiting.append(r)
+                self.waiting_ticks += 1
                 continue
             if stalled:
                 held.append(r)
@@ -406,7 +531,7 @@ class LiveEngine(Engine):
         return cls(rec["rows"], rec["cols"], {tup(c) for c in rec["blocked"]},
                    {k: tup(v) for k, v in rec["robots"].items()}, {k: tup(v) for k, v in rec["goals"].items()},
                    planner=planner, stability_gain=rec["stability_gain"], speeds=rec["speeds"],
-                   horizon=rec["horizon"])
+                   horizon=rec["horizon"], cut=rec.get("cut", "shared"))
 
     @classmethod
     def _recorded_planner(cls, rec):

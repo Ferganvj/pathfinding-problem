@@ -303,7 +303,7 @@ class Renderer:
             r = self.text(s, label, self.f_small, INK, (lx + 22, ly + 2))
             lx = r.right / k + 18
         hint = ("Left-drag: draw walls  ·  Right-drag: erase  ·  Drag a robot or goal to move it  ·  "
-                "Space: pause  ·  P: person  ·  R: restart  ·  N: new layout")
+                "Space: pause  ·  P: person  ·  R: restart  ·  N: new layout  ·  K: cut mode  ·  E: eager")
         self.text(s, self.app.notice or hint, self.f_small, INK if self.app.notice else SUB, (self.gx, ly + 28))
 
     def side_panel(self, s):

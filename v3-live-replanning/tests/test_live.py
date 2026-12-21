@@ -214,12 +214,133 @@ def test_replay_reproduces_a_live_run():
     assert recorded.pos == eng.pos
 
 
+class DelayedPlanner:
+    """An async planner whose result is ready `delay` polls after the job is submitted."""
+
+    def __init__(self, delay):
+        self.delay, self.job, self.left, self.result = delay, None, 0, None
+
+    def submit(self, job_id, grid, agents):
+        self.job, self.left = job_id, self.delay
+        self.result, _ = PLANNER(grid, agents, None)
+
+    def poll(self, tick):
+        if self.job is None:
+            return None
+        if self.left > 0:
+            self.left -= 1
+            return None
+        job, self.job = self.job, None
+        return job, self.result
+
+
+def corridor_run(cut, delay=4, horizon=6):
+    """A1 is slow and its route gets a new wall; A2 is fast, far away, and unaffected.
+    The horizon (6 steps) is longer than the planning time (4 ticks)."""
+    eng = LiveEngine(4, 10, set(), {"A1": (0, 1), "A2": (0, 3)}, {"A1": (9, 1), "A2": (9, 3)},
+                     planner=DelayedPlanner(delay), speeds={"A1": 3, "A2": 1}, horizon=horizon, cut=cut)
+    while eng.plan_paths is None:
+        safe_tick(eng)
+    for _ in range(2):
+        safe_tick(eng)
+    eng.add_walls([(4, 1)])
+    a2_waits, version = 0, eng.plan_version
+    while eng.plan_version == version:
+        rep = safe_tick(eng)
+        a2_waits += "A2" in rep.waiting
+    assert run_until_arrived(eng)
+    return a2_waits, eng
+
+
+def test_per_robot_cut_lets_an_unaffected_robot_keep_moving_while_planning():
+    shared, _ = corridor_run("shared")                        # A1's shared commit crosses the wall: all drain
+    per_robot, eng = corridor_run("per-robot")
+    assert shared > 0 and per_robot == 0
+    short, _ = corridor_run("per-robot", horizon=2)            # a horizon shorter than planning: A2 waits a bit
+    assert 0 < short < shared
+    assert (4, 1) not in [c for p in eng.plan_paths.values() for c in p]
+
+
+def test_per_robot_cut_never_commits_into_a_new_wall():
+    _, eng = corridor_run("per-robot", delay=0)
+    assert eng.watchdog_trips == 0 and eng.pos["A1"] == (9, 1)
+
+
+@pytest.mark.parametrize("seed", range(8))
+@pytest.mark.parametrize("cut", ["shared", "per-robot"])
+def test_walls_across_routes_in_both_cut_modes_with_service(seed, cut):
+    eng = make_live(14, 22, 0.1, 8, seed, planner=DelayedPlanner(seed % 3), horizon=seed % 4, cut=cut)
+    rng = random.Random(seed)
+    for _ in range(5):
+        safe_tick(eng)
+    for t in range(3):
+        if eng.plan_paths:
+            ahead = sorted({c for r, p in eng.plan_paths.items() for c in p[eng.progress[r] + 2:]})
+            eng.add_walls(rng.sample(ahead, min(4, len(ahead))))
+        for _ in range(6):
+            safe_tick(eng)
+            eng.service()
+    for _ in range(1500):
+        goals = eng.effective_goals()
+        if not eng.moving and all(eng.pos[r] == goals[r] for r in eng.pos):
+            break
+        safe_tick(eng)
+        eng.service()
+    assert all(eng.pos[r] == eng.effective_goals()[r] for r in eng.pos)
+    assert eng.watchdog_trips == 0
+
+
+def test_service_uses_a_plan_before_the_next_tick():
+    eng = LiveEngine(4, 10, set(), {"A1": (0, 1)}, {"A1": (9, 1)}, planner=DelayedPlanner(0))
+    assert eng.service() and eng.plan_version == 0             # submitted without waiting for a tick
+    assert eng.service() and eng.plan_version == 1             # collected on the next call (the next frame)
+    assert not eng.service()                                   # nothing to do: not recorded
+    rep = safe_tick(eng)
+    assert rep.replanned and rep.moved == ["A1"]
+    ticks_only = LiveEngine(4, 10, set(), {"A1": (0, 1)}, {"A1": (9, 1)}, planner=DelayedPlanner(0))
+    assert not safe_tick(ticks_only).moved                     # submit on this tick, collect on the next
+
+
+def test_cut_mode_can_be_switched_and_is_checked():
+    eng = make_live(8, 10, 0.1, 4, 3)
+    eng.cut_mode = "per-robot"
+    with pytest.raises(ValueError):
+        eng.cut_mode = "sometimes"
+    assert eng.cut_mode == "per-robot"
+    assert [e["kind"] for e in eng.record["events"]] == ["cut_mode"]
+
+
+def test_replay_reproduces_per_robot_cuts_service_and_mode_switches():
+    eng = make_live(14, 22, 0.1, 6, 6, horizon=2, cut="per-robot")
+    for t in range(200):
+        if t == 5:
+            eng.add_walls([(11, y) for y in range(3, 9)])
+            eng.service()
+        if t == 12:
+            eng.delay("A2", 5)
+        if t == 20:
+            eng.cut_mode = "shared"
+            eng.remove_walls([(11, 5)])
+        if 25 <= t < 45:
+            eng.set_obstacles([(t - 25, 7)])
+            eng.service()
+        if t == 30:
+            eng.cut_mode = "per-robot"
+        if t == 45:
+            eng.set_obstacles([])
+        safe_tick(eng)
+    again = LiveEngine.replay(eng.to_json(), planner=PLANNER, ticks=eng.tick_no)
+    assert again.pos == eng.pos and again.moving == eng.moving and again.cut_mode == eng.cut_mode
+    assert [(h.moved, h.status) for h in again.history] == [(h.moved, h.status) for h in eng.history]
+
+
 # --- property-based: M2a's random sequences with timing switched on ----------------------
 
 class RandomLiveEvents(RuleBasedStateMachine):
-    @initialize(seed=st.integers(0, 10_000), n=st.integers(2, 8), horizon=st.integers(0, 2))
-    def setup(self, seed, n, horizon):
-        self.eng = make_live(6, 8, 0.1, n, seed, horizon=horizon)
+    @initialize(seed=st.integers(0, 10_000), n=st.integers(2, 8), horizon=st.integers(0, 3),
+                cut=st.sampled_from(["shared", "per-robot"]))
+    def setup(self, seed, n, horizon, cut):
+        self.eng = make_live(6, 8, 0.1, n, seed, horizon=horizon, cut=cut)
         self.cells = [(x, y) for x in range(8) for y in range(6)]
 
     @rule(i=st.integers(0, 47), j=st.integers(0, 47))
@@ -258,10 +379,20 @@ class RandomLiveEvents(RuleBasedStateMachine):
         robots = sorted(self.eng.pos)
         self.eng.move_robot(robots[r % len(robots)], self.cells[i])
 
-    @rule(k=st.integers(1, 8))
-    def tick(self, k):
+    @rule(k=st.integers(1, 8), between=st.booleans())
+    def tick(self, k, between):
         for _ in range(k):
             safe_tick(self.eng)
+            if between:                            # the eager loop: plan between ticks too
+                self.eng.service()
+
+    @rule()
+    def service(self):
+        self.eng.service()
+
+    @rule()
+    def switch_cut_mode(self):
+        self.eng.cut_mode = "per-robot" if self.eng.cut_mode == "shared" else "shared"
 
     @invariant()
     def watchdog_never_trips(self):

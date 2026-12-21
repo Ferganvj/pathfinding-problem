@@ -31,7 +31,7 @@ from dataclasses import dataclass, field
 from typing import Deque, Dict, List, Optional, Sequence, Tuple
 
 from .cbs import Agent, PlanResult, _precheck, arrival_time
-from .grid import Cell, Grid, distances_to
+from .grid import Cell, Grid
 
 Config = Tuple[Cell, ...]
 
@@ -69,13 +69,14 @@ class LaCAM:
         self.ids = [a.id for a in agents]
         self.result = PlanResult(status="timeout", planner="LaCAM")
         self._t_used = 0.0
-        problem = _precheck(grid, agents)
+        dists: Dict[str, Dict[Cell, int]] = {}
+        problem = _precheck(grid, agents, dists)
         if problem:
             self.result.status, self.result.message = problem
             self.open: List[_High] = []
             return
         self.goals: Config = tuple(a.goal for a in agents)
-        self.dists = [distances_to(grid, a.goal) for a in agents]
+        self.dists = [dists[a.id] for a in agents]
         self.rng = random.Random(seed)
         start: Config = tuple(a.start for a in agents)
         root = self._node(start, None)
@@ -263,5 +264,6 @@ def _valid_step(q_from, q_to, moves) -> bool:
 
 
 def solve_lacam(grid: Grid, agents: Sequence[Agent], time_limit_s: float, seed: int = 0) -> PlanResult:
-    """One-shot LaCAM with a time limit."""
-    return LaCAM(grid, agents, seed).run(time.monotonic() + time_limit_s)
+    """One-shot LaCAM with a time limit, counting its set-up (distance tables) too."""
+    deadline = time.monotonic() + time_limit_s
+    return LaCAM(grid, agents, seed).run(deadline)

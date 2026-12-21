@@ -192,14 +192,14 @@ def solve(grid: Grid, agents: Sequence[Agent], time_limit_s: float, forbid_rotat
         res.elapsed_ms = (time.monotonic() - t0) * 1000
         return res
 
-    problem = _precheck(grid, agents)
+    dists: Dict[str, Dict[Cell, int]] = {}
+    problem = _precheck(grid, agents, dists)
     if problem:
         return finish(*problem)
 
     ids = [a.id for a in agents]
     by_id = {a.id: a for a in agents}
     goals = {a.id: a.goal for a in agents} if targets else None
-    dists = {a.id: distances_to(grid, a.goal) for a in agents}
 
     def conflicts_of(paths):
         return find_all_conflicts(paths, ids, rotations=forbid_rotations, goals=goals)
@@ -322,8 +322,11 @@ def _branches(conflict: Conflict, node: _Node):
             yield a, replace(c, edge=c.edge | {move})
 
 
-def _precheck(grid: Grid, agents: Sequence[Agent]):
-    """Cheap checks that make the search pointless; returns (status, message) or None."""
+def _precheck(grid: Grid, agents: Sequence[Agent], dists: Optional[Dict[str, Dict[Cell, int]]] = None):
+    """Cheap checks that make the search pointless; returns (status, message) or None.
+
+    The reachability check computes each goal's distance table; pass `dists` to keep
+    them (by robot id) so the search doesn't compute them again."""
     seen_start: Dict[Cell, str] = {}
     seen_goal: Dict[Cell, str] = {}
     for a in agents:
@@ -334,6 +337,9 @@ def _precheck(grid: Grid, agents: Sequence[Agent]):
                 return "invalid", f"{a.id} and {seen[cell]} share the {what} {cell}"
             seen[cell] = a.id
     for a in agents:
-        if a.start not in distances_to(grid, a.goal):
+        d = distances_to(grid, a.goal)
+        if dists is not None:
+            dists[a.id] = d
+        if a.start not in d:
             return "unreachable", f"{a.id}'s goal {a.goal} can't be reached from {a.start}"
     return None

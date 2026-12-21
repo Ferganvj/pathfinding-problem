@@ -43,7 +43,9 @@ class Settings:
     tick_s: float = 0.1             # one engine tick; a move takes `speed` ticks
     speeds: Tuple[int, int] = (2, 4)
     budget_s: float = 0.1           # planner budget per job
-    horizon: int = 1                # cut steps added for planning time
+    horizon: int = 2                # cut steps each robot commits to while the planner works
+    cut: str = "per-robot"          # "per-robot" or "shared" commit cut (engine/live.py); K switches it
+    eager: bool = True              # plan between ticks too (engine.service()); E switches it
     person: bool = False
     person_step_ticks: int = 4
     walls: Optional[FrozenSet[Cell]] = None   # a fixed map (e.g. from a floor-plan image) instead of a random one
@@ -75,7 +77,8 @@ class SimApp:
         planner = self._planner_given or deterministic_planner(2000)
         self.engine = LiveEngine(st.rows, st.cols, set(grid.blocked), dict(zip(self.ids, cells[:st.robots])),
                                  dict(zip(self.ids, cells[st.robots:])), planner=planner,
-                                 speeds={r: rng.randint(*st.speeds) for r in self.ids}, horizon=st.horizon)
+                                 speeds={r: rng.randint(*st.speeds) for r in self.ids}, horizon=st.horizon,
+                                 cut=st.cut)
         self.acc = 0.0
         self.trails: Dict[str, Deque[Cell]] = {r: deque([self.engine.pos[r]], maxlen=60) for r in self.ids}
         self.ghosts: Dict[str, Tuple[List[Cell], float]] = {}     # previous routes, fading out
@@ -124,6 +127,7 @@ class SimApp:
                 self.ghosts[r] = (route, left - dt)
         if self.paused:
             return 0
+        self.service()
         self.acc += dt
         n = 0
         while self.acc >= self.settings.tick_s and n < 5:      # never more than 5 catch-up ticks per frame
@@ -133,6 +137,15 @@ class SimApp:
         if n == 5:
             self.acc = 0.0
         return n
+
+    def service(self) -> None:
+        """Eager mode: let the engine plan between ticks (a result is used the frame it lands)."""
+        if not self.settings.eager:
+            return
+        before = {r: self.route_ahead(r) for r in self.ids}
+        version = self.engine.plan_version
+        if self.engine.service() and self.engine.plan_version != version:
+            self._note_plan(before, version)
 
     def step(self) -> None:
         """One engine tick, plus the person and the bookkeeping for the screen."""
@@ -156,20 +169,36 @@ class SimApp:
             if self.trails[r][-1] != eng.pos[r]:
                 self.trails[r].append(eng.pos[r])
         if eng.plan_version != version:
-            res = eng.last_result
-            changed = {r for r in self.ids if before[r] and self.route_ahead(r)
-                       and set(before[r]) != set(self.route_ahead(r))}
-            for r in changed:
-                self.ghosts[r] = (before[r], 1.6)
-            self.rerouted = changed
-            if version > 0:
-                self.say(f"Replanned · {res.planner}", f"{res.elapsed_ms:.0f} ms · {len(changed)} rerouted")
-            else:
-                self.say(f"Planned · {res.planner}", f"{res.elapsed_ms:.0f} ms")
+            self._note_plan(before, version)
         elif rep.status == "no plan" and (len(self.log) == 0 or self.log[-1].text != "No plan"):
             self.say("No plan", "robots wait: " + (rep.message or "")[:40])
         if eng.arrived and (not self.log or self.log[-1].text != "All robots arrived"):
             self.say("All robots arrived")
+
+    def _note_plan(self, before, version) -> None:
+        res = self.engine.last_result
+        changed = {r for r in self.ids if before[r] and self.route_ahead(r)
+                   and set(before[r]) != set(self.route_ahead(r))}
+        for r in changed:
+            self.ghosts[r] = (before[r], 1.6)
+        self.rerouted = changed
+        if version > 0:
+            self.say(f"Replanned · {res.planner}", f"{res.elapsed_ms:.0f} ms · {len(changed)} rerouted")
+        else:
+            self.say(f"Planned · {res.planner}", f"{res.elapsed_ms:.0f} ms")
+
+    def switch_cut(self) -> None:
+        st = self.settings
+        st.cut = "shared" if st.cut == "per-robot" else "per-robot"
+        self.engine.cut_mode = st.cut
+        self.say(f"Cut: {st.cut}", "per-robot: robots the change misses keep going" if st.cut == "per-robot"
+                 else "shared: one cut step for all robots")
+
+    def switch_eager(self) -> None:
+        st = self.settings
+        st.eager = not st.eager
+        self.say(f"Eager planning {'on' if st.eager else 'off'}",
+                 "plans used the frame they land" if st.eager else "plans used on ticks only")
 
     # --- input ---------------------------------------------------------------------
 
@@ -241,6 +270,10 @@ class SimApp:
             self.reset(self.settings.seed)
         elif name == "n":
             self.reset(self.settings.seed + 1)
+        elif name == "k":
+            self.switch_cut()
+        elif name == "e":
+            self.switch_eager()
 
     def toggle_person(self) -> None:
         if self.person:

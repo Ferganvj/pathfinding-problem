@@ -12,6 +12,8 @@ Keys
   B            take the reference (the table must be empty)
   Space        pause or resume the robots
   G            new goals for every robot
+  K            switch the commit cut: per-robot or shared
+  E            switch eager planning on or off
   Esc          quit
   Drag a goal ring on the map to move it.
 Virtual table only (mouse on the camera view)
@@ -42,6 +44,10 @@ def main(argv=None):
     ap.add_argument("--delay-ms", type=float, default=60, help="virtual table: simulated camera delay")
     ap.add_argument("--budget-ms", type=float, default=100, help="planner time per job")
     ap.add_argument("--fps", type=int, default=60)
+    ap.add_argument("--cut", choices=["per-robot", "shared"], default="per-robot",
+                    help="commit cut for replans (K switches it while running)")
+    ap.add_argument("--no-eager", action="store_true", help="plan on ticks only (E switches it while running)")
+    ap.add_argument("--horizon", type=int, default=2, help="steps each robot commits to while the planner works")
     ap.add_argument("--frames", type=int, default=0, help="quit after this many window frames (for tests)")
     ap.add_argument("--screenshot", help="save the last window frame to this PNG")
     args = ap.parse_args(argv)
@@ -68,7 +74,9 @@ def main(argv=None):
 
     worker = PlannerWorker(budget_s=args.budget_ms / 1000)
     worker.wait_ready()
-    app = LiveApp(source, spec, cam, LiveSettings(robots=args.robots, seed=args.seed), planner=worker).start()
+    settings = LiveSettings(robots=args.robots, seed=args.seed, cut=args.cut, eager=not args.no_eager,
+                            horizon=args.horizon)
+    app = LiveApp(source, spec, cam, settings, planner=worker).start()
     if args.virtual:
         app.capture_reference()                          # the virtual table starts empty
 
@@ -98,6 +106,10 @@ def main(argv=None):
                         app.paused = not app.paused
                     elif ev.key == pygame.K_g:
                         app.shuffle_goals()
+                    elif ev.key == pygame.K_k:
+                        app.set_cut("shared" if app.settings.cut == "per-robot" else "per-robot")
+                    elif ev.key == pygame.K_e:
+                        app.set_eager(not app.settings.eager)
                     elif args.virtual and ev.key == pygame.K_h:
                         hand_on = True
                     elif args.virtual and ev.key == pygame.K_c:
@@ -140,7 +152,8 @@ def main(argv=None):
             lat = f" · reroute {app.latencies[-1] * 1000:.0f} ms" if app.latencies else ""
             ms = f"{snap.timings['total'] * 1000:.0f} ms" if snap is not None and "total" in snap.timings else "–"
             info = f"camera {app.camera_fps:.0f} fps, {app.frame_age() * 1000:.0f} ms old · perception {ms}{lat}"
-            helpers = "B reference · Space pause · G new goals · drag a goal ring"
+            status += f" · {app.modes}"
+            helpers = "B reference · Space pause · G goals · K cut · E eager · drag a goal ring"
             if args.virtual:
                 helpers += " · click: box · right-click: remove · hold H: hand · C: cover markers · L: light"
             view.draw(screen, app.frame.image if app.frame is not None else None, snap, app.engine,

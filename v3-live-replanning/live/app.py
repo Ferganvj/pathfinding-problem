@@ -46,6 +46,9 @@ class LiveSettings:
     keep_busy: bool = True               # give an arrived robot a new goal after `rest_s`
     rest_s: float = 1.0
     reference_frames: int = 8
+    cut: str = "per-robot"               # commit cut for replans: "per-robot" or "shared" (engine/live.py)
+    eager: bool = True                   # plan between ticks too, not only on them (engine.service())
+    horizon: int = 2                     # steps each robot commits to while the planner works
 
 
 @dataclass
@@ -73,7 +76,8 @@ class LiveApp:
         self.ids = list(robots)
         self.engine = LiveEngine(spec.rows, spec.cols, set(), dict(robots), dict(goals),
                                  planner=planner or deterministic_planner(2000),
-                                 speeds={r: self.rng.randint(*st.speeds) for r in self.ids})
+                                 speeds={r: self.rng.randint(*st.speeds) for r in self.ids},
+                                 cut=st.cut, horizon=st.horizon)
         self.sync = MapSync(self.engine, stale_s=st.stale_s)
         self.snapshot: Optional[Snapshot] = None
         self.frame = None                                   # the frame the snapshot came from
@@ -164,12 +168,39 @@ class LiveApp:
         if new is not None:
             self._apply(*new)
         if not self.paused:
+            self._service(now)
             self._acc += dt
             while self._acc >= self.settings.tick_s:
                 self._acc -= self.settings.tick_s
                 self._tick(now)
+            self._service(now)
         else:
             self.sync.watchdog(now)
+
+    def _service(self, now: float) -> None:
+        if self.settings.eager:
+            before = self.engine.plan_version
+            if self.engine.service():
+                self._note_plan(now, before)
+
+    def _note_plan(self, now: float, before: int) -> None:
+        if self.engine.plan_version != before and self._change_t is not None:
+            self.latencies.append(now - self._change_t)
+            self._say(f"Rerouted {(now - self._change_t) * 1000:.0f} ms after the camera saw it")
+            self._change_t = None
+
+    def set_cut(self, mode: str) -> None:
+        self.engine.cut_mode = mode                         # checked by the engine
+        self.settings.cut = mode
+        self._say(f"Cut: {mode}")
+
+    def set_eager(self, on: bool) -> None:
+        self.settings.eager = on
+        self._say(f"Eager planning {'on' if on else 'off'}")
+
+    @property
+    def modes(self) -> str:
+        return f"{self.settings.cut} cut, horizon {self.engine.horizon}{', eager' if self.settings.eager else ''}"
 
     def _apply(self, frame, snap: Snapshot) -> None:
         was_healthy = self.snapshot.healthy if self.snapshot is not None else None
@@ -196,10 +227,7 @@ class LiveApp:
         before = eng.plan_version
         eng.tick()
         if eng.plan_version != before:
-            if self._change_t is not None:
-                self.latencies.append(now - self._change_t)
-                self._say(f"Rerouted {(now - self._change_t) * 1000:.0f} ms after the camera saw it")
-                self._change_t = None
+            self._note_plan(now, before)
         elif self._change_t is not None and now - self._change_t > 2.0 and eng.plan_paths is not None:
             self._change_t = None                            # the plan was still valid: nothing to reroute
         if self.settings.keep_busy:

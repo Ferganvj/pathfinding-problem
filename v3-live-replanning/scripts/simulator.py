@@ -30,6 +30,10 @@ def main() -> None:
     ap.add_argument("--budget-ms", type=float, default=100, help="planner time per job")
     ap.add_argument("--in-process", action="store_true", help="plan in this process instead of a worker")
     ap.add_argument("--fps", type=int, default=60)
+    ap.add_argument("--cut", choices=["per-robot", "shared"], default="per-robot",
+                    help="commit cut for replans (K switches it while running)")
+    ap.add_argument("--no-eager", action="store_true", help="plan on ticks only (E switches it while running)")
+    ap.add_argument("--horizon", type=int, default=2, help="steps each robot commits to while the planner works")
     args = ap.parse_args()
 
     os.environ.setdefault("PYGAME_HIDE_SUPPORT_PROMPT", "1")
@@ -45,7 +49,8 @@ def main() -> None:
         from perception.floorplan import load_floorplan
         walls = frozenset(load_floorplan(args.map, args.cols, args.rows))
     settings = Settings(rows=args.rows, cols=args.cols, robots=args.robots, seed=args.seed,
-                        person=args.person, budget_s=args.budget_ms / 1000, walls=walls)
+                        person=args.person, budget_s=args.budget_ms / 1000, walls=walls,
+                        cut=args.cut, eager=not args.no_eager, horizon=args.horizon)
     worker = None
     if args.in_process:
         planner = default_planner(settings.budget_s)
@@ -61,7 +66,8 @@ def main() -> None:
     clock = pygame.time.Clock()
     gc.collect()
     gc.freeze()            # keep start-up objects out of later collections (long pauses, see PLAN.md)
-    keys = {pygame.K_SPACE: "space", pygame.K_s: "s", pygame.K_p: "p", pygame.K_r: "r", pygame.K_n: "n"}
+    keys = {pygame.K_SPACE: "space", pygame.K_s: "s", pygame.K_p: "p", pygame.K_r: "r", pygame.K_n: "n",
+            pygame.K_k: "k", pygame.K_e: "e"}
     try:
         running = True
         while running:

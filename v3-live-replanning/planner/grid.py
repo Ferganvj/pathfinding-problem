@@ -37,16 +37,18 @@ def distances_to(grid: Grid, goal: Cell) -> Dict[Cell, int]:
     """
     if not grid.is_free(goal):
         return {}
+    cols, rows, blocked = grid.cols, grid.rows, grid.blocked      # inlined: this runs once per robot per plan
     dist = {goal: 0}
     queue = deque([goal])
+    pop, push = queue.popleft, queue.append
     while queue:
-        x, y = queue.popleft()
-        d = dist[(x, y)] + 1
-        for dx, dy in STEPS:
-            n = (x + dx, y + dy)
-            if n not in dist and grid.is_free(n):
+        c = pop()
+        x, y = c
+        d = dist[c] + 1
+        for n in ((x + 1, y), (x - 1, y), (x, y + 1), (x, y - 1)):    # same order as STEPS
+            if n not in dist and 0 <= n[0] < cols and 0 <= n[1] < rows and n not in blocked:
                 dist[n] = d
-                queue.append(n)
+                push(n)
     return dist
 
 
