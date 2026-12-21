@@ -47,12 +47,18 @@ class TableTracker:
         img = np.concatenate([np.asarray(corners[i], np.float64).reshape(4, 2) for i in seen])
         ok, rvec, tvec, inl = cv2.solvePnPRansac(obj, img, self.cam.K, self.cam.dist, reprojectionError=3.0,
                                                  flags=cv2.SOLVEPNP_IPPE)
-        if not ok or inl is None or len(inl) < 4 * self.min_markers:
+        if not ok or inl is None or len(inl) < 4:
             return PoseResult(self.pose, len(seen), float("nan"), False)
-        inl = inl.ravel()
-        rvec, tvec = cv2.solvePnPRefineLM(obj[inl], img[inl], self.cam.K, self.cam.dist, rvec, tvec)
+        # RANSAC's own model comes from a minimal sample, so a good point can land just
+        # outside its threshold. Refine on its inliers, then decide inliers again against
+        # the refined pose (and refine once more on those).
+        rvec, tvec = cv2.solvePnPRefineLM(obj[inl.ravel()], img[inl.ravel()], self.cam.K, self.cam.dist, rvec, tvec)
+        good = np.linalg.norm(project(self.cam, Pose.from_rvec(rvec, tvec), obj) - img, axis=1) < 3.0
+        if good.sum() < 4 * self.min_markers:
+            return PoseResult(self.pose, len(seen), float("nan"), False)
+        rvec, tvec = cv2.solvePnPRefineLM(obj[good], img[good], self.cam.K, self.cam.dist, rvec, tvec)
         new = Pose.from_rvec(rvec, tvec)
-        err = project(self.cam, new, obj[inl]) - img[inl]
+        err = project(self.cam, new, obj[good]) - img[good]
         rms = float(np.sqrt((err ** 2).sum(1).mean()))
         if rms > self.max_rms_px:
             return PoseResult(self.pose, len(seen), rms, False)

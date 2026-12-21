@@ -176,6 +176,8 @@ Set one end-to-end target from sense to act: camera exposure and transfer, perce
   Measured on the virtual table, the camera seeing a box → new plan took 573 ms median with shared and ticks only, and 112 ms with per-robot and eager. The waiting time at cuts fell from 1.9 s to 0.1 s per robot per minute. The live window and the simulator default to per-robot and eager; the engine's default stays shared as the reference. The random-sequence tests draw and switch modes mid-run.
 - *Found in M5:* the committed step of a moving robot was taken from `progress`, wrong when its plan waits before the move. That affected both cut modes (shared: 1 failure in 180 runs with a delayed planner) and is fixed. Also found: LaCAM's set-up (a distance table per goal, computed twice) ran before its clock started in `solve_lacam`, up to 56 ms on a 20 ms budget with 60 robots; the tables are now shared with the precheck and the clock starts first (within 2 ms of budget). The fallback chain was never affected.
 
+- **Built: realistic virtual table.** Six switchable render effects (shadows, uneven light, drifting light, flicker, blur, compression), presets and three box colours, all off by default. Four switchable perception options for what they exposed: local light correction, robot-shadow masking (light direction estimated from the shadows), a new-edge cue for objects close to the table's colour, and marker re-detection. With the options on, no obstacle is missed under any effect tested, pale boxes included. Box shadows remain the main false-block source and are left to M7 on purpose (a grey box and a shadow look alike). *Found:* the table pose needed all 12 corners as RANSAC inliers of a minimal-sample model, so three good markers could be rejected; inliers are now decided against the refined pose.
+
 ### M5b · Moving obstacles (people, carts)
 Until this milestone, a moving obstacle is just cells that turn blocked, then free again, from one snapshot to the next. The safety layers keep robots out of those cells, but the planner only knows where the obstacle is now, not where it's going. So a person crossing the floor causes a replan almost every step, and robots about to step into the person's next cell have to hold. The v3 preview shows exactly this.
 
@@ -210,7 +212,7 @@ The classical pipeline from M4–M5 stays as the baseline, the fallback and a cr
 - **Test set:**
   - labelled by a person and independent of the classical pipeline, otherwise "beats classical" can't be measured
   - split by session, day or lighting, never by random frame, since neighbouring frames are near-copies
-  - named slices: shadows, glare, hands, floor-coloured objects, new objects
+  - named slices: shadows, glare, hands, floor-coloured objects, new objects (the realistic virtual table renders all but glare, with exact labels, so pre-training data needs no camera)
   - metrics per cell, with bootstrap confidence intervals: **missed-obstacle rate** (the main safety metric), false-block rate, robot-vs-obstacle confusion, flicker on static scenes, latency
   - one sealed test set used rarely, plus fresh sets added over time, so repeated checks don't overfit it
 - **Uncertainty:** temperature scaling on a calibration split, a small ensemble of 3–5 models, and a threshold for "unknown" set with conformal risk control. Its guarantee assumes no distribution shift, so drift is monitored too.

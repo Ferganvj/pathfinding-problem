@@ -16,6 +16,17 @@ Per frame:
 6. A robot whose marker was seen recently but not now (hidden by a hand, glare)
    makes the cells around it UNKNOWN.
 
+Switchable options (`DetectParams`, all off by default, so the steps above are the
+reference behaviour), for what the realism effects in perception/synth.py exposed:
+- `lighting="local"`: a smooth brightness field per region instead of one gain
+  per frame, for light that changes unevenly (a lamp, a window, a passing cloud).
+- `robot_shadows`: estimate where the light is from the shadows next to the
+  robots, and mask each robot's shadow along with its body.
+- `edges`: a cell with new edges that the empty table didn't have counts as
+  occupied, which catches objects close in colour to the table.
+- `marker_retry`: a marker (robot or corner) missed in the full frame is looked
+  for again, enlarged 2× with a finer detector, around where it was last seen.
+
 The reference photo is taken only when the table is empty (`capture_reference`)
 and refreshed only after checking that it still is (`refresh_reference`):
 adaptive background models slowly learn a box that stays put, which is exactly
@@ -49,6 +60,14 @@ class DetectParams:
     robot_margin_mm: float = 6.0
     lost_window_s: float = 2.0        # a robot unseen for longer is no longer treated as hidden
     inflate_cells: int = 0
+    lighting: str = "global"          # "global": one brightness gain per frame; "local": a smooth field
+    light_block_px: int = 64          # local lighting: block size for the brightness field (mm at 1 px/mm)
+    robot_shadows: bool = False       # mask each robot's shadow, with the light direction estimated live
+    edges: bool = False               # new edges in a cell count as an obstacle
+    edge_thresh: float = 40.0         # Sobel magnitude above the reference's for a "new edge" pixel
+    edge_frac: float = 0.02           # share of a cell's pixels on new edges that makes it occupied
+    edge_spread_px: int = 4           # an edge this close to a cell boundary counts for both cells
+    marker_retry: bool = False        # look again, enlarged, for markers that just went missing
 
 
 class Perception:
@@ -59,6 +78,20 @@ class Perception:
         dp = cv2.aruco.DetectorParameters()
         dp.cornerRefinementMethod = cv2.aruco.CORNER_REFINE_SUBPIX
         self.detector = cv2.aruco.ArucoDetector(aruco_dictionary(), dp)
+        fine = cv2.aruco.DetectorParameters()               # for marker_retry, on a 2× enlarged window
+        fine.cornerRefinementMethod = cv2.aruco.CORNER_REFINE_SUBPIX
+        fine.adaptiveThreshWinSizeMin, fine.adaptiveThreshWinSizeMax, fine.adaptiveThreshWinSizeStep = 3, 33, 4
+        fine.minMarkerPerimeterRate = 0.02
+        fine.polygonalApproxAccuracyRate = 0.06
+        fine.perspectiveRemovePixelPerCell = 8
+        fine.maxErroneousBitsInBorderRate = 0.5
+        fine.errorCorrectionRate = 0.8
+        self.detector_fine = cv2.aruco.ArucoDetector(aruco_dictionary(), fine)
+        self._last_px: Dict[int, np.ndarray] = {}           # last image position of each robot marker
+        self.shadow_offset: Optional[np.ndarray] = None     # estimated robot-shadow offset (mm), or None
+        self._shadow_votes = 0
+        self.retried = 0                                    # markers found by marker_retry
+        self._ref_grad: Optional[np.ndarray] = None
         self.filter = CellFilter(spec.rows, spec.cols, filt)
         self.reference: Optional[np.ndarray] = None        # top-down Lab float32 of the empty table
         self.reference_bgr: Optional[np.ndarray] = None    # the same, as an image (saved with the rig)
@@ -87,6 +120,96 @@ class Perception:
                     robots[i] = c.reshape(4, 2)
         return table, robots
 
+    def _retry_marker(self, gray, mid: int, centre_px) -> Optional[np.ndarray]:
+        h, w = gray.shape
+        cx, cy = int(centre_px[0]), int(centre_px[1])
+        x0, y0, x1, y1 = max(cx - 70, 0), max(cy - 70, 0), min(cx + 70, w), min(cy + 70, h)
+        if x1 - x0 < 20 or y1 - y0 < 20:
+            return None
+        win = cv2.resize(gray[y0:y1, x0:x1], None, fx=2, fy=2, interpolation=cv2.INTER_CUBIC)
+        corners, ids, _ = self.detector_fine.detectMarkers(win)
+        if ids is None:
+            return None
+        for c, i in zip(corners, ids.ravel()):
+            if int(i) == mid:
+                return c.reshape(4, 2) / 2 + [x0, y0]
+        return None
+
+    def _gain_field(self, lab: np.ndarray, valid: np.ndarray) -> np.ndarray:
+        """Brightness ratio to the reference, smooth over the table (lighting="local").
+
+        Per block, the median ratio over pixels whose colour (a, b) still matches the
+        reference; then a 3 × 3 median over blocks, so a block taken up by an object
+        is outvoted by its neighbours; then a smooth upscale."""
+        p, ref = self.p, self.reference
+        L, Lr = lab[..., 0], ref[..., 0]
+        chroma = np.hypot(lab[..., 1] - ref[..., 1], lab[..., 2] - ref[..., 2])
+        use = valid & (Lr > 20) & (chroma < p.diff_thresh / 2)
+        ratio = np.where(use, L / np.maximum(Lr, 1.0), np.nan).astype(np.float32)
+        B, step = p.light_block_px, 4                     # every 4th pixel each way: same medians, 16× less work
+        h, w = L.shape
+        gh, gw = -(-h // B), -(-w // B)
+        pad = np.full((gh * B, gw * B), np.nan, np.float32)
+        pad[:h, :w] = ratio
+        b = B // step
+        sub = pad[::step, ::step]
+        blocks = sub.reshape(gh, b, gw, b).transpose(0, 2, 1, 3).reshape(gh, gw, b * b)
+        enough = np.isfinite(blocks).sum(-1) >= 0.25 * b * b
+        with np.errstate(all="ignore"):
+            med = np.where(enough, np.nanmedian(np.where(enough[..., None], blocks, 0), -1), np.nan)
+        overall = np.nanmedian(med) if np.isfinite(med).any() else 1.0
+        med = np.where(np.isfinite(med), med, overall)
+        padded = np.pad(med, 1, mode="edge")
+        stack = np.stack([padded[dy:dy + gh, dx:dx + gw] for dy in range(3) for dx in range(3)])
+        med = np.median(stack, 0).astype(np.float32)
+        # smooth it at 1/8 resolution (a full-size blur this wide costs more than everything else)
+        small = cv2.resize(med, (gw * B // 8, gh * B // 8), interpolation=cv2.INTER_LINEAR)
+        small = cv2.GaussianBlur(small, (0, 0), B / 16)
+        field = cv2.resize(small, (gw * B, gh * B), interpolation=cv2.INTER_LINEAR)[:h, :w]
+        return np.clip(field, 0.5, 1.6)
+
+    def _estimate_shadow(self, lab: np.ndarray, rmask: np.ndarray, centres) -> None:
+        """Where robot shadows fall: the direction around robots where the table got
+        darker without changing colour, and how far that reaches. Averaged over robots
+        and frames; one robot's neighbouring box can't swing it on its own."""
+        s, p, ref = self.spec, self.p, self.reference
+        k = p.px_per_mm
+        ratio = lab[..., 0] / np.maximum(ref[..., 0], 1.0)
+        chroma = np.hypot(lab[..., 1] - ref[..., 1], lab[..., 2] - ref[..., 2])
+        shade = ((ratio < 0.9) & (ratio > 0.3) & (chroma < 10) & ~rmask).astype(np.float32)
+        R = s.robot_radius_mm + p.robot_margin_mm
+        ang = np.radians(np.arange(0, 360, 10))
+        rad = np.arange(R + 2, R + 90, 3.0)
+        votes = []
+        for (x, y) in centres:
+            mx = ((x + np.outer(np.cos(ang), rad)) * k).astype(np.float32)
+            my = ((y + np.outer(np.sin(ang), rad)) * k).astype(np.float32)
+            prof = cv2.remap(shade, mx, my, cv2.INTER_NEAREST, borderMode=cv2.BORDER_CONSTANT, borderValue=0)
+            near = prof[:, :4].mean(1)
+            near = (np.roll(near, 1) + near + np.roll(near, -1)) / 3
+            best = int(np.argmax(near))
+            if near[best] < 0.6 or np.median(near) > 0.3:
+                continue                                    # no clear shadow on one side of this robot
+            sector = prof[[(best - 1) % len(ang), best, (best + 1) % len(ang)]].mean(0)
+            run = int(np.argmax(sector < 0.5)) if (sector < 0.5).any() else len(rad)
+            reach = rad[max(run - 1, 0)] - s.robot_radius_mm   # far edge of the shadow beyond the robot
+            votes.append(reach * np.array([np.cos(ang[best]), np.sin(ang[best])]))
+        if not votes:
+            return
+        v = np.median(np.array(votes), 0)
+        self.shadow_offset = v if self.shadow_offset is None else 0.8 * self.shadow_offset + 0.2 * v
+        self._shadow_votes += 1
+
+    def _new_edges(self, td_gray: np.ndarray, gain) -> np.ndarray:
+        """Pixels on strong edges that the empty table doesn't have."""
+        def grad(g):
+            g = cv2.GaussianBlur(g, (3, 3), 0)
+            return cv2.magnitude(cv2.Sobel(g, cv2.CV_32F, 1, 0), cv2.Sobel(g, cv2.CV_32F, 0, 1))
+        if self._ref_grad is None:
+            self._ref_grad = grad(cv2.cvtColor(self.reference_bgr, cv2.COLOR_BGR2GRAY).astype(np.float32))
+        cur = td_gray.astype(np.float32) / gain
+        return (grad(cur) - self._ref_grad) > self.p.edge_thresh
+
     def _topdown_lab(self, frame) -> np.ndarray:
         td = cv2.remap(frame, self._maps[0], self._maps[1], cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
         self.last_topdown = td
@@ -104,9 +227,10 @@ class Perception:
             raise ValueError(f"reference is {topdown_bgr.shape[1]}×{topdown_bgr.shape[0]} px, expected {want[1]}×{want[0]}")
         self.reference_bgr = topdown_bgr.copy()
         self.reference = self._lab(topdown_bgr)
+        self._ref_grad = None
         self.filter.reset()
 
-    def _robot_mask(self, centres: Iterable[Tuple[float, float]]) -> np.ndarray:
+    def _robot_mask(self, centres: Iterable[Tuple[float, float]], with_shadows: bool = True) -> np.ndarray:
         """Where robots appear in the top-down view: their footprint and the shadow of their top.
 
         Seen from the camera, a robot's top projects onto the table further from the
@@ -122,11 +246,16 @@ class Perception:
         r = s.robot_radius_mm + p.robot_margin_mm
         ang = np.linspace(0, 2 * np.pi, 24, endpoint=False)
         circle = np.stack([np.cos(ang), np.sin(ang)], 1)
+        shadow = self.shadow_offset if (p.robot_shadows and self._shadow_votes >= 5) else None
         for (x, y) in centres:
             top = np.array([C[0] + (x - C[0]) * f, C[1] + (y - C[1]) * f])
             pts = np.concatenate([np.array([x, y]) + circle * r, top + circle * r * f])
             hull = cv2.convexHull((pts * k).astype(np.int32))
             cv2.fillConvexPoly(mask, hull, 1)
+            if shadow is not None and with_shadows:
+                rs = r + 6                                 # the shadow's soft edge
+                pts = np.concatenate([np.array([x, y]) + circle * rs, np.array([x, y]) + shadow + circle * rs])
+                cv2.fillConvexPoly(mask, cv2.convexHull((pts * k).astype(np.int32)), 1)
         return mask.astype(bool)
 
     def _cell_fraction(self, mask: np.ndarray) -> np.ndarray:
@@ -165,6 +294,7 @@ class Perception:
             return False, "no frames"
         self.reference = np.median(np.stack(labs), 0).astype(np.float32)
         self.reference_bgr = np.median(np.stack(tds), 0).astype(np.uint8)
+        self._ref_grad = None
         self.filter.reset()
         return True, f"reference taken from {len(labs)} frames"
 
@@ -190,6 +320,7 @@ class Perception:
             return False, f"table not empty: {busy} cells differ from the reference"
         self.reference = lab
         self.reference_bgr = self.last_topdown.copy()
+        self._ref_grad = None
         return True, f"reference refreshed (brightness ×{g:.2f})"
 
     # --- the frame -------------------------------------------------------------------
@@ -199,7 +330,17 @@ class Perception:
         timings: Dict[str, float] = {}
         t0 = time.perf_counter()
         self.frame_no += 1
-        table, robot_px = self.markers(frame)
+        gray = frame if frame.ndim == 2 else cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        table, robot_px = self.markers(gray)
+        if p.marker_retry:                                  # corner markers too: two missing stop everything
+            for mid in self.spec.corner_ids:
+                if mid not in table and mid in self._last_px:
+                    c = self._retry_marker(gray, mid, self._last_px[mid])
+                    if c is not None:
+                        table[mid] = c
+                        self.retried += 1
+            for mid, c in table.items():
+                self._last_px[mid] = c.mean(0)
         timings["markers"] = time.perf_counter() - t0
 
         t1 = time.perf_counter()
@@ -220,8 +361,16 @@ class Perception:
 
         # robots, parallax-corrected
         t1 = time.perf_counter()
+        if p.marker_retry:
+            for mid, (ts, _) in list(self._last_seen.items()):
+                if mid not in robot_px and t - ts <= p.lost_window_s and mid in self._last_px:
+                    c = self._retry_marker(gray, mid, self._last_px[mid])
+                    if c is not None:
+                        robot_px[mid] = c
+                        self.retried += 1
         robots: Dict[int, RobotSeen] = {}
         for mid, c in robot_px.items():
+            self._last_px[mid] = c.mean(0)
             xy = pixels_to_plane(self.cam, self.tracker.pose, c, s.robot_height_mm).mean(0)
             cell = s.cell_of(*xy)
             self._last_seen[mid] = (t, (float(xy[0]), float(xy[1])))
@@ -238,11 +387,28 @@ class Perception:
         t1 = time.perf_counter()
         centres = [r.xy_mm for r in robots.values()] + [self._last_seen[m][1] for m in lost]
         rmask = self._robot_mask(centres)
-        g = self._gain(lab, self.reference, ~rmask)
-        lab[..., 0] /= g
+        if p.lighting == "local":
+            gain = self._gain_field(lab, ~rmask)
+            g = float(np.median(gain))
+        else:
+            g = gain = self._gain(lab, self.reference, ~rmask)
+        lab[..., 0] /= gain
+        if p.robot_shadows and robots:
+            body = self._robot_mask([r.xy_mm for r in robots.values()], with_shadows=False)
+            self._estimate_shadow(lab, body, [r.xy_mm for r in robots.values()])
+            rmask = self._robot_mask(centres)               # now with the (updated) shadows
         diff = (self._lab_distance(lab, self.reference) > p.diff_thresh) & ~rmask
         diff = cv2.morphologyEx(diff.astype(np.uint8), cv2.MORPH_OPEN, self._kernel).astype(bool)
         frac = self._cell_fraction(diff)
+        if p.edges:
+            td_gray = cv2.cvtColor(self.last_topdown, cv2.COLOR_BGR2GRAY)
+            edge_mask = cv2.dilate(rmask.astype(np.uint8), self._kernel, iterations=3).astype(bool)
+            edges = self._new_edges(td_gray, gain) & ~edge_mask
+            # an edge on or near a cell boundary counts for the cells on both sides
+            if p.edge_spread_px:
+                n = 2 * p.edge_spread_px + 1
+                edges = cv2.dilate(edges.astype(np.uint8), np.ones((n, n), np.uint8)).astype(bool)
+            frac = np.maximum(frac, np.where(self._cell_fraction(edges) >= p.edge_frac, 1.0, 0.0))
         moving = np.zeros_like(frac, bool)
         if self._prev_lab is not None:
             excl = rmask | (self._prev_mask if self._prev_mask is not None else False)

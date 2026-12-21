@@ -16,7 +16,8 @@ from collections import deque
 from dataclasses import replace
 from typing import Callable, Deque, List, Optional
 
-from perception.synth import Box, Hand, Renderer, Robot, Scene
+from perception.scenario import COLOURS
+from perception.synth import Box, Hand, Realism, Renderer, Robot, Scene
 
 from .camera import Frame
 
@@ -34,11 +35,12 @@ class VirtualTable:
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self.settings = {"width": renderer.cam.size[0], "height": renderer.cam.size[1], "fps": fps, "virtual": 1}
+        self.box_colour = "cardboard"                      # see perception/scenario.py COLOURS
 
     # --- the scene -------------------------------------------------------------------------
 
     def place_box(self, x: float, y: float, size: float = 60.0, height: float = 40.0) -> Box:
-        b = Box(x - size / 2, y - size / 2, x + size / 2, y + size / 2, height)
+        b = Box(x - size / 2, y - size / 2, x + size / 2, y + size / 2, height, COLOURS[self.box_colour][0])
         with self._lock:
             self.scene = replace(self.scene, boxes=self.scene.boxes + [b])
         return b
@@ -68,13 +70,34 @@ class VirtualTable:
         with self._lock:
             self.scene = replace(self.scene, gain=gain)
 
+    def cycle_box_colour(self) -> str:
+        """Next colour for boxes put down from now on: cardboard, grey, table-like."""
+        names = list(COLOURS)
+        self.box_colour = names[(names.index(self.box_colour) + 1) % len(names)]
+        return self.box_colour
+
+    @property
+    def realism(self) -> Realism:
+        return self.renderer.realism
+
+    def set_realism(self, realism: Realism) -> None:
+        with self._lock:
+            self.renderer.realism = realism
+
+    def toggle_effect(self, effect: str) -> bool:
+        """Switch one realism effect (Realism.EFFECTS) on or off; returns whether it is now on."""
+        with self._lock:
+            self.renderer.realism = self.renderer.realism.toggled(effect)
+            return effect in self.renderer.realism.active()
+
     # --- frames ----------------------------------------------------------------------------
 
     def capture(self, t: Optional[float] = None) -> Frame:
         """Render the current scene now and queue it (handed out after `delay_s`)."""
         with self._lock:
             scene = self.scene
-        img = self.renderer.render(scene)
+        with self._lock:                                   # realism can change from the UI thread
+            img = self.renderer.render(scene)
         with self._cond:
             self._seq += 1
             f = Frame(self._seq, self.clock() if t is None else t, img)

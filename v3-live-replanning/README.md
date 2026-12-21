@@ -93,8 +93,7 @@ There is no camera yet, so everything here is tested on rendered frames. A small
 
 **Known limits of the classical pipeline:**
 - An obstacle must differ in colour from the table. A box close to the table's colour can be missed; that is part of what M7's learned model is for.
-- Shadows are not modelled by the renderer, so how often a robot's or a hand's shadow registers as an obstacle is untested. Lightness counts half in the comparison to make that less likely.
-- A lamp switched on at one side changes brightness unevenly, which reads as obstacles until the reference is retaken on an empty table.
+- Shadows, uneven light, blur and compression: see *Realistic virtual table* below, which measures them and adds switchable options for each.
 - Tall objects also block cells just behind them as seen from the camera. That's on the safe side.
 
 **M5's software is done; its real-camera checks are still open** ([live/](live/), [sources/camera.py](sources/camera.py), [scripts/live.py](scripts/live.py)). No camera has been connected yet, so everything below runs against a *virtual table*: the rendered rig from M4, running live, where boxes, a hand and covered markers are added by mouse or by a test.
@@ -112,6 +111,47 @@ There is no camera yet, so everything here is tested on rendered frames. A small
   - Covering one corner marker changes nothing (three are enough). Covering two stops every robot until they are uncovered.
   - A camera that goes quiet for longer than 0.5 s stops every robot.
   - The window runs headless on the virtual table, and the camera source keeps only the newest frame and reconnects after a failure.
+
+**Realistic virtual table.** The M4 renderer drew a clean, evenly lit table. Real footage won't be, so the renderer now has six effects, each switchable ([perception/synth.py](perception/synth.py), `Realism`):
+
+- **shadows**: boxes, hands and robots cast soft shadows onto the table, away from a light at a set direction and height
+- **uneven**: a bright patch, as from a lamp or window to one side
+- **drift**: that patch moves slowly, as daylight does
+- **flicker**: exposure varies a little from frame to frame
+- **blur**: slight defocus
+- **jpeg**: compression, as in a phone's Wi-Fi stream
+
+There are also presets (`off`, `indoor`, `phone`, `harsh`) and three box colours: cardboard, grey, and a pale grey close to the table itself. With every effect off, frames are identical to before, so the M4 tests are unchanged.
+
+Measured against these, the M4 pipeline had four weak spots. Each now has a perception option ([perception/pipeline.py](perception/pipeline.py), `DetectParams`), off by default there so M4 stays the reference:
+
+- **`lighting="local"`**: brightness is corrected per 64 px block (median over pixels that still match the table's colour) instead of once for the whole frame, so a moving bright patch no longer reads as obstacles.
+- **`robot_shadows`**: the direction and length of robots' shadows are estimated from the shadows themselves, and that area is masked along with the robot. No light direction is configured. Box shadows are left alone on purpose: a grey box and a shadow look alike, and missing a box is the worse error.
+- **`edges`**: a cell with new edges (not in the reference photo) counts as occupied. That finds boxes close to the table's colour by their outline.
+- **`marker_retry`**: a marker (robot or corner) that was just lost is looked for again around where it was, enlarged 2× with a finer detector.
+
+The live window turns all four on. Results on the scripted 190-frame session, counted in cell-frames (one cell wrong in one frame), M4 pipeline → all four options:
+
+| Effect | Pale boxes missed | False blocks (cardboard) | Robot markers dropped | ms per frame |
+|---|---|---|---|---|
+| none | 292 → 0 | 0 → 159 | 0 → 0 % | 19 → 27 |
+| shadows | 220 → 0 | 1408 → 1173 | 0 → 0 % | |
+| uneven | 292 → 0 | 0 → 159 | 0 → 0 % | |
+| drift | 244 → 0 | 3313 → 159 | 0 → 0 % | |
+| flicker | 292 → 0 | 0 → 159 | 0 → 0 % | |
+| blur | 292 → 0 | 118 → 161 | 58 → 24 % | |
+| jpeg | 292 → 0 | 0 → 159 | 9 → 0 % | |
+| phone preset | 220 → 0 | 1072 → 1272 | 68 → 7 % | |
+| harsh preset | 133 → 0 | 3266 → 2002 | 67 → 47 % | |
+
+- **Cardboard and grey boxes are never missed**, under any effect, with either setting. With the options on, pale boxes aren't missed either.
+- **The cost is false blocks and time.** On a clean image, the edge option adds about one false cell per frame: 145 of the 159 are next to a box, where an edge on a cell line counts for both cells. Under blur and the phone preset, the options add some false blocks too. That's the safe direction: a detour, not a collision. Perception takes about 8 ms more per frame.
+- **Box shadows stay the main source of false blocks** (shadows, phone, harsh), and the harsh preset still loses almost half of the robot markers. Telling a shadow from a dark object is what M7's learned model is for. The renderer can now generate labelled frames with shadows, light changes and pale objects for it.
+- **Robots whose marker is lost before it was ever seen** read as obstacles (BLOCKED), which is just as safe as UNKNOWN. A test checks that a robot without a visible marker is never on a FREE cell.
+
+`python scripts/realism_report.py` prints the full table (every effect × box colour × setting). In the live window, `--realism phone` starts with a preset, 1–6 switch the effects, O changes the colour of boxes put down next, 7–0 switch the perception options and `--perception reference` starts with the M4 pipeline. [tests/test_realism.py](tests/test_realism.py) checks each effect and that each option fixes what it targets without missing an obstacle.
+
+*Found while building this:* a real bug in the table pose, fixed outright. RANSAC's final pose comes from a minimal sample, so with exactly three corner markers visible, one good corner could land just outside its 3 px threshold, and the tracker, which needed all 12 corners as inliers, reported the pose lost. Every robot stopped for no reason. It showed under the phone preset while a hand covered the fourth marker, with every corner within 1.3 px of the truth. The pose is now refined first, and inliers are decided again against the refined pose.
 
 **Still to do for M5,** with a camera: run the checks above on the real table and measure the real latency end to end. The scripts are ready: [scripts/calibrate.py](scripts/calibrate.py) for the rig, [scripts/measure_latency.py](scripts/measure_latency.py) for the camera, and [scripts/record_session.py](scripts/record_session.py) for the first real regression clips.
 
@@ -180,7 +220,7 @@ Runs the rendered session through perception and the engine, and prints the time
 python scripts/live.py --virtual
 ```
 
-The live window on the virtual table (no camera needed). With a calibrated camera: `python scripts/live.py --device 0 --camera camera.json`; a phone running an IP-camera app works too, with its stream URL as `--device`. `--cut shared --no-eager` starts in the M2b replanning mode. `python scripts/measure_latency.py --device 0` measures the camera's own delay. For a real clip: `python scripts/replay.py clip.avi --camera camera.json --reference reference.png --robots "0,4>11,4; 5,0>5,7"`.
+The live window on the virtual table (no camera needed). `--realism indoor|phone|harsh` makes the rendered camera look more like real footage. With a calibrated camera: `python scripts/live.py --device 0 --camera camera.json`; a phone running an IP-camera app works too, with its stream URL as `--device`. `--cut shared --no-eager` starts in the M2b replanning mode. `python scripts/measure_latency.py --device 0` measures the camera's own delay. For a real clip: `python scripts/replay.py clip.avi --camera camera.json --reference reference.png --robots "0,4>11,4; 5,0>5,7"`.
 
 ```bash
 python scripts/calibrate.py board --out board.png

@@ -21,14 +21,14 @@ import random
 import threading
 import time
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from typing import Callable, Deque, Dict, List, Optional, Tuple
 
 import numpy as np
 
 from engine import deterministic_planner
 from engine.live import LiveEngine
-from perception.pipeline import Perception
+from perception.pipeline import DetectParams, Perception
 from perception.rig import CameraModel, TableSpec
 from world import BLOCKED, UNKNOWN, Snapshot
 from world.sync import MapSync
@@ -49,6 +49,9 @@ class LiveSettings:
     cut: str = "per-robot"               # commit cut for replans: "per-robot" or "shared" (engine/live.py)
     eager: bool = True                   # plan between ticks too, not only on them (engine.service())
     horizon: int = 2                     # steps each robot commits to while the planner works
+    # perception options (perception/pipeline.py); the measured-best set is on, each can be switched
+    detect: DetectParams = field(default_factory=lambda: DetectParams(
+        lighting="local", robot_shadows=True, edges=True, marker_retry=True))
 
 
 @dataclass
@@ -65,7 +68,7 @@ class LiveApp:
         self.settings = st = settings or LiveSettings()
         self.clock = clock
         self.threaded = threaded
-        self.perception = Perception(spec, cam)
+        self.perception = Perception(spec, cam, st.detect)
         self._per_lock = threading.Lock()
         self.rng = random.Random(st.seed)
         if robots is None:
@@ -197,6 +200,25 @@ class LiveApp:
     def set_eager(self, on: bool) -> None:
         self.settings.eager = on
         self._say(f"Eager planning {'on' if on else 'off'}")
+
+    PERCEPTION_OPTIONS = ("lighting", "robot_shadows", "edges", "marker_retry")
+
+    def toggle_perception(self, option: str) -> bool:
+        """Switch one perception option; returns whether it is now on."""
+        with self._per_lock:
+            p = self.perception.p
+            if option == "lighting":
+                p = replace(p, lighting="global" if p.lighting == "local" else "local")
+            else:
+                p = replace(p, **{option: not getattr(p, option)})
+            self.perception.p = self.settings.detect = p
+        on = self.perception_options().count(option) > 0
+        self._say(f"Perception {option.replace('_', ' ')}: {'on' if on else 'off'}")
+        return on
+
+    def perception_options(self) -> List[str]:
+        p = self.perception.p
+        return [o for o in self.PERCEPTION_OPTIONS if (p.lighting == "local" if o == "lighting" else getattr(p, o))]
 
     @property
     def modes(self) -> str:

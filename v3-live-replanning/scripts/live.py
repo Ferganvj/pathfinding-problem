@@ -16,11 +16,14 @@ Keys
   E            switch eager planning on or off
   Esc          quit
   Drag a goal ring on the map to move it.
+  7 8 9 0      perception options: local lighting, robot shadows, new edges, marker retry
 Virtual table only (mouse on the camera view)
   Left click   put a box down          Right click   take a box away
   Hold H       a hand follows the mouse
   C            cover two corner markers (the table pose is lost)
   L            dim or restore the light
+  1 … 6        realism effects: shadows, uneven light, drifting light, flicker, blur, compression
+  O            next box colour: cardboard, grey, table-like
 """
 from __future__ import annotations
 
@@ -48,6 +51,10 @@ def main(argv=None):
                     help="commit cut for replans (K switches it while running)")
     ap.add_argument("--no-eager", action="store_true", help="plan on ticks only (E switches it while running)")
     ap.add_argument("--horizon", type=int, default=2, help="steps each robot commits to while the planner works")
+    ap.add_argument("--realism", default="off", choices=["off", "indoor", "phone", "harsh"],
+                    help="virtual table: how real the rendered camera looks (1-6 switch effects)")
+    ap.add_argument("--perception", default="all", choices=["all", "reference"],
+                    help="all options on (default) or the M4 reference pipeline (7-0 switch options)")
     ap.add_argument("--frames", type=int, default=0, help="quit after this many window frames (for tests)")
     ap.add_argument("--screenshot", help="save the last window frame to this PNG")
     args = ap.parse_args(argv)
@@ -60,10 +67,11 @@ def main(argv=None):
     from perception.rig import CameraModel, TableSpec, pixels_to_plane
 
     if args.virtual:
-        from perception.synth import Renderer, default_rig
+        from perception.synth import Realism, Renderer, default_rig
         from sources.virtual import VirtualTable
         spec, cam, pose = default_rig()
-        source = VirtualTable(Renderer(spec, cam, pose, seed=args.seed), fps=30, delay_s=args.delay_ms / 1000)
+        source = VirtualTable(Renderer(spec, cam, pose, seed=args.seed, realism=Realism.preset(args.realism)),
+                              fps=30, delay_s=args.delay_ms / 1000)
     else:
         if not args.camera:
             ap.error("--camera camera.json is needed with a real camera (see scripts/calibrate.py), or use --virtual")
@@ -76,6 +84,9 @@ def main(argv=None):
     worker.wait_ready()
     settings = LiveSettings(robots=args.robots, seed=args.seed, cut=args.cut, eager=not args.no_eager,
                             horizon=args.horizon)
+    if args.perception == "reference":
+        from perception.pipeline import DetectParams
+        settings.detect = DetectParams()
     app = LiveApp(source, spec, cam, settings, planner=worker).start()
     if args.virtual:
         app.capture_reference()                          # the virtual table starts empty
@@ -87,6 +98,9 @@ def main(argv=None):
     clock = pygame.time.Clock()
     gc.collect()
     gc.freeze()
+    from perception.synth import Realism as _R
+    effect_keys = dict(zip([pygame.K_1, pygame.K_2, pygame.K_3, pygame.K_4, pygame.K_5, pygame.K_6], _R.EFFECTS))
+    perception_keys = dict(zip([pygame.K_7, pygame.K_8, pygame.K_9, pygame.K_0], LiveApp.PERCEPTION_OPTIONS))
     dragging_goal = None
     hand_on = False
     covered = dimmed = False
@@ -110,6 +124,13 @@ def main(argv=None):
                         app.set_cut("shared" if app.settings.cut == "per-robot" else "per-robot")
                     elif ev.key == pygame.K_e:
                         app.set_eager(not app.settings.eager)
+                    elif ev.key in perception_keys:
+                        app.toggle_perception(perception_keys[ev.key])
+                    elif args.virtual and ev.key in effect_keys:
+                        on = source.toggle_effect(effect_keys[ev.key])
+                        app._say(f"Realism {effect_keys[ev.key]}: {'on' if on else 'off'}")
+                    elif args.virtual and ev.key == pygame.K_o:
+                        app._say(f"Boxes from now on: {source.cycle_box_colour()}")
                     elif args.virtual and ev.key == pygame.K_h:
                         hand_on = True
                     elif args.virtual and ev.key == pygame.K_c:
@@ -153,12 +174,15 @@ def main(argv=None):
             ms = f"{snap.timings['total'] * 1000:.0f} ms" if snap is not None and "total" in snap.timings else "–"
             info = f"camera {app.camera_fps:.0f} fps, {app.frame_age() * 1000:.0f} ms old · perception {ms}{lat}"
             status += f" · {app.modes}"
-            helpers = "B reference · Space pause · G goals · K cut · E eager · drag a goal ring"
+            helpers = "B reference · Space pause · G goals · K cut · E eager · 7–0 perception · drag a goal ring"
             if args.virtual:
-                helpers += " · click: box · right-click: remove · hold H: hand · C: cover markers · L: light"
+                helpers += " · click/right-click: box · H hand · C cover · L light · 1–6 realism · O colour"
+            opts = ", ".join(o.replace("robot_", "").replace("marker_", "") for o in app.perception_options()) or "none"
+            caption = (f"Virtual table · realism: {', '.join(source.realism.active()) or 'off'} · boxes: "
+                       f"{source.box_colour}" if args.virtual else f"Camera {args.device}") + f" · perception: {opts}"
             view.draw(screen, app.frame.image if app.frame is not None else None, snap, app.engine,
                       app.perception.tracker.pose, status=status, info=info,
-                      caption=("Virtual table (rendered)" if args.virtual else f"Camera {args.device}"),
+                      caption=caption,
                       log=[line.text for line in app.log], help_line=helpers)
             pygame.display.flip()
             clock.tick(args.fps)

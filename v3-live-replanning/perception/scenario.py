@@ -43,10 +43,19 @@ def _lerp(a, b, u):
     return a + (b - a) * u
 
 
-def table_session() -> List[Truth]:
+# Box colours (BGR) for the colour variants of the session. The table top is about (196, 204, 208).
+COLOURS = {
+    "cardboard": ((60, 95, 150), (40, 60, 120)),
+    "grey": ((120, 124, 126), (90, 92, 95)),            # mid and dark grey: as dark as a shadow, no colour
+    "table-like": ((176, 186, 192), (160, 170, 178)),   # close to the table: Lab distance about 8 and 16
+}
+
+
+def table_session(colours: str = "cardboard") -> List[Truth]:
     robots = [Robot(10, 75, 75, 0), Robot(11, 525, 325, 30), Robot(12, 575, 125, 90)]
-    box_a = Box(160, 110, 230, 170, 40, (60, 95, 150))
-    box_b = Box(330, 230, 395, 320, 80, (40, 60, 120))
+    ca, cb = COLOURS[colours]
+    box_a = Box(160, 110, 230, 170, 40, ca)
+    box_b = Box(330, 230, 395, 320, 80, cb)
     out: List[Truth] = []
 
     def hand_path(f, f0, f1, start, end):
@@ -134,3 +143,91 @@ def hand_cells(spec: TableSpec, pose: Pose, hand: Hand) -> np.ndarray:
     P = np.stack([hand.x + rx * np.sin(u) * np.cos(v), hand.y + ry * np.sin(u) * np.sin(v),
                   -hand.height + rz * np.cos(u)], -1).reshape(-1, 3)
     return _raster(spec, [_to_table(pose.centre, P)])
+
+
+def score_session(truth, frames, params=None, rig=None):
+    """Run perception over the session and check every frame against the truth.
+
+    Returns lists of (frame, cell) for obstacle cells reported FREE ("missed") and
+    free cells reported BLOCKED ("false"), plus robot-position, hidden-robot and
+    health errors, marker drop-outs and per-frame timings. Cells next to a hand or
+    just after a lost pose get a grace period; see the conditions below."""
+    from .pipeline import DetectParams, Perception
+    from .synth import default_rig
+    from world import BLOCKED, FREE, UNKNOWN
+    SPEC, CAM, POSE = rig or default_rig()
+    per = Perception(SPEC, CAM, params or DetectParams())
+    ok, msg = per.capture_reference(frames[:REFERENCE_FRAMES])
+    assert ok, msg
+    last_hand = {}
+    since_unhealthy = 10 ** 6
+    seen_boxes = []                                  # (frame, apparent cells) of every resting box
+    report = {"missed": [], "false": [], "robots": [], "hidden": [], "health": [], "times": [],
+              "dropped": [], "robot_frames": 0, "hidden_free": []}
+    for f in range(REFERENCE_FRAMES, len(frames)):
+        tr = truth[f]
+        snap = per.process(frames[f], tr.t)
+        report["times"].append(snap.timings.get("total", 0.0))
+        if snap.healthy != tr.healthy:
+            report["health"].append(f)
+        if not snap.healthy:
+            assert (snap.states == UNKNOWN).all()
+            since_unhealthy = 0
+            continue
+        since_unhealthy += 1
+        for h in tr.scene.hands:
+            for y, x in zip(*np.nonzero(hand_cells(SPEC, POSE, h) > 0)):
+                last_hand[(x, y)] = f
+        foot = np.zeros((SPEC.rows, SPEC.cols))
+        for b in tr.resting:
+            fo, ap = box_cells(SPEC, POSE, b)
+            foot = np.maximum(foot, fo)
+            seen_boxes.append((f, ap))
+        near = np.zeros_like(foot, bool)            # cells a box covered (as seen) in the last 12 frames
+        for g, ap in seen_boxes:
+            if f - g <= 12:
+                near |= ap > 0
+        for y in range(SPEC.rows):
+            for x in range(SPEC.cols):
+                st = snap.states[y, x]
+                quiet = f - last_hand.get((x, y), -99) > 4 and since_unhealthy > 12
+                settled = f - last_hand.get((x, y), -99) > 14 and since_unhealthy > 12
+                if foot[y, x] >= 0.10 and quiet and st == FREE:
+                    report["missed"].append((f, (x, y)))
+                if not near[y, x] and settled and st == BLOCKED:
+                    report["false"].append((f, (x, y)))
+        hidden = set(tr.hidden_robots)
+        under_hand = np.zeros((SPEC.rows, SPEC.cols), bool)
+        for h in tr.scene.hands:
+            under_hand |= hand_cells(SPEC, POSE, h) > 0
+        # a hand also hides markers on top of robots beside the cells it covers on the table
+        under_hand = cv2.dilate(under_hand.astype(np.uint8), np.ones((3, 3), np.uint8)).astype(bool)
+        for r in tr.scene.robots:
+            cx, cy = SPEC.cell_of(r.x, r.y)
+            got = snap.robots.get(r.marker_id)
+            if under_hand[cy, cx] and r.marker_id not in hidden:
+                # a passing hand may or may not hide the marker: either seen right, or hidden and unknown
+                if got is None and snap.states[cy, cx] != UNKNOWN:
+                    report["hidden"].append((f, r.marker_id))
+                    if snap.states[cy, cx] == FREE:
+                        report["hidden_free"].append((f, r.marker_id))
+                elif got is not None and got.cell != (cx, cy):
+                    report["robots"].append((f, r.marker_id))
+                continue
+            if r.marker_id in hidden:
+                if r.marker_id in snap.robots or snap.states[cy, cx] != UNKNOWN:
+                    report["hidden"].append((f, r.marker_id))
+                if r.marker_id not in snap.robots and snap.states[cy, cx] == FREE:
+                    report["hidden_free"].append((f, r.marker_id))
+                continue
+            report["robot_frames"] += 1
+            if got is None:
+                # a missed detection must leave the robot's cell UNKNOWN, never FREE
+                report["dropped"].append((f, r.marker_id))
+                if snap.states[cy, cx] != UNKNOWN:
+                    report["hidden"].append((f, r.marker_id))
+                if snap.states[cy, cx] == FREE:                 # the safety failure: BLOCKED is still safe
+                    report["hidden_free"].append((f, r.marker_id))
+            elif got.cell != (cx, cy) or np.hypot(got.xy_mm[0] - r.x, got.xy_mm[1] - r.y) > 3:
+                report["robots"].append((f, r.marker_id))
+    return report
