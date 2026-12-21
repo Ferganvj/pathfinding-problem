@@ -167,7 +167,9 @@ Set one end-to-end target from sense to act: camera exposure and transfer, perce
 - **Done when:**
   - a box placed or removed triggers a reroute within the measured end-to-end latency
   - a hand over the table drives the affected cells to unknown and the nearby robots hold
-  - covering a corner marker causes a safe stop
+  - covering corner markers until fewer than three are visible causes a safe stop (covering one doesn't: three are enough for the pose)
+- **Built (software).** No camera yet, so the loop runs on a *virtual table* (the M4 renderer, live, changed by mouse or test). `CameraSource` keeps only the newest frame, stamps it on arrival, asks for exposure, white balance and focus to be locked, and reconnects. `LiveApp` runs perception on a thread and times each reroute. The checks above pass on the virtual table, frame by frame. Measured there: perception 18 ms per frame; camera seeing a new box → new plan in force 606 ms median, mostly waiting for moves already under way (the single commit cut shared by all robots) plus a tick each to submit and collect the planner job. `scripts/measure_latency.py` (screen flash → camera) is ready for the real camera's delay. **Open:** the checks on a real camera, and the real end-to-end latency.
+- *Found in M5:* per-robot cut points (Hönig et al. 2019) and collecting planner results between ticks would shorten reroutes; worth doing before real robots (M6), where a move takes longer.
 
 ### M5b · Moving obstacles (people, carts)
 Until this milestone, a moving obstacle is just cells that turn blocked, then free again, from one snapshot to the next. The safety layers keep robots out of those cells, but the planner only knows where the obstacle is now, not where it's going. So a person crossing the floor causes a replan almost every step, and robots about to step into the person's next cell have to hold. The v3 preview shows exactly this.

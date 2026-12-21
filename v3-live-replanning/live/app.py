@@ -1,0 +1,251 @@
+"""The live app's logic, without a window: camera → perception → map → replan → move.
+
+- A perception thread takes the newest frame from the source, turns it into a
+  snapshot, and hands the newest snapshot over. Frames that arrive while it is
+  busy are skipped, never queued, so the map is never further behind than one
+  frame plus processing time.
+- `update(now)` (the window calls it every frame) applies the newest snapshot
+  through MapSync, ticks the engine at 10 Hz, and keeps the robots busy with new
+  goals.
+- The engine's robots are virtual. Robots the camera sees are obstacles to them.
+- Reroute latency: when something new in the way (cells turning BLOCKED or
+  UNKNOWN) makes the engine replan, the time from the capture of the frame that
+  showed it to the new plan being in force. Cells clearing and new goals don't count.
+
+With `threaded=False` nothing runs in the background: `update` processes the
+newest frame itself, so tests can step time exactly.
+"""
+from __future__ import annotations
+
+import random
+import threading
+import time
+from collections import deque
+from dataclasses import dataclass
+from typing import Callable, Deque, Dict, List, Optional, Tuple
+
+import numpy as np
+
+from engine import deterministic_planner
+from engine.live import LiveEngine
+from perception.pipeline import Perception
+from perception.rig import CameraModel, TableSpec
+from world import BLOCKED, UNKNOWN, Snapshot
+from world.sync import MapSync
+
+Cell = Tuple[int, int]
+
+
+@dataclass
+class LiveSettings:
+    robots: int = 4
+    seed: int = 1
+    tick_s: float = 0.1
+    speeds: Tuple[int, int] = (3, 5)     # engine ticks per cell
+    stale_s: float = 0.5                 # no healthy snapshot for this long: all robots stop
+    keep_busy: bool = True               # give an arrived robot a new goal after `rest_s`
+    rest_s: float = 1.0
+    reference_frames: int = 8
+
+
+@dataclass
+class LogLine:
+    t: float
+    text: str
+
+
+class LiveApp:
+    def __init__(self, source, spec: TableSpec, cam: CameraModel, settings: Optional[LiveSettings] = None,
+                 planner=None, threaded: bool = True, clock: Callable[[], float] = time.monotonic,
+                 robots: Optional[Dict[str, Cell]] = None, goals: Optional[Dict[str, Cell]] = None):
+        self.source, self.spec, self.cam = source, spec, cam
+        self.settings = st = settings or LiveSettings()
+        self.clock = clock
+        self.threaded = threaded
+        self.perception = Perception(spec, cam)
+        self._per_lock = threading.Lock()
+        self.rng = random.Random(st.seed)
+        if robots is None:
+            cells = [(x, y) for y in range(spec.rows) for x in range(spec.cols)]
+            picks = self.rng.sample(cells, 2 * st.robots)
+            ids = [f"A{i + 1}" for i in range(st.robots)]
+            robots, goals = dict(zip(ids, picks[:st.robots])), dict(zip(ids, picks[st.robots:]))
+        self.ids = list(robots)
+        self.engine = LiveEngine(spec.rows, spec.cols, set(), dict(robots), dict(goals),
+                                 planner=planner or deterministic_planner(2000),
+                                 speeds={r: self.rng.randint(*st.speeds) for r in self.ids})
+        self.sync = MapSync(self.engine, stale_s=st.stale_s)
+        self.snapshot: Optional[Snapshot] = None
+        self.frame = None                                   # the frame the snapshot came from
+        self.log: Deque[LogLine] = deque(maxlen=8)
+        self.latencies: List[float] = []                    # seen → new plan in force, seconds
+        self.paused = False
+        self._acc = 0.0
+        self._last_now: Optional[float] = None
+        self._last_seq = 0
+        self._new: Optional[Tuple[object, Snapshot]] = None
+        self._new_lock = threading.Lock()
+        self._change_t: Optional[float] = None              # capture time of the frame that changed the map
+        self._arrived_at: Dict[str, float] = {}
+        self._frame_times: Deque[float] = deque(maxlen=30)
+        self._stop = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+
+    # --- perception ------------------------------------------------------------------------
+
+    def _process(self, frame) -> Snapshot:
+        with self._per_lock:
+            return self.perception.process(frame.image, frame.t)
+
+    def _perceive_loop(self) -> None:
+        while not self._stop.is_set():
+            f = self.source.latest(after=self._last_seq, timeout=0.1)
+            if f is None:
+                continue
+            self._last_seq = f.seq
+            snap = self._process(f)
+            with self._new_lock:
+                self._new = (f, snap)
+
+    def start(self) -> "LiveApp":
+        """Start the source and the perception thread (threaded mode only; tests step by hand)."""
+        if self.threaded and self._thread is None:
+            self.source.start()
+            self._stop.clear()
+            self._thread = threading.Thread(target=self._perceive_loop, name="perception", daemon=True)
+            self._thread.start()
+        return self
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=2.0)
+            self._thread = None
+        if self.threaded:
+            self.source.stop()
+
+    def capture_reference(self, timeout: float = 3.0) -> Tuple[bool, str]:
+        """Take the empty-table reference from the next few frames."""
+        frames, seq = [], self._last_seq
+        deadline = self.clock() + timeout
+        while len(frames) < self.settings.reference_frames and self.clock() < deadline:
+            f = self.source.latest(after=seq, timeout=0.2) if self.threaded else self._capture_now(seq)
+            if f is not None:
+                frames.append(f.image)
+                seq = f.seq
+        if len(frames) < self.settings.reference_frames:
+            return False, "not enough frames from the camera"
+        with self._per_lock:
+            ok, why = self.perception.capture_reference(frames)
+        self._say("Reference taken" if ok else f"Reference refused: {why}")
+        return ok, why
+
+    def _capture_now(self, seq):
+        if hasattr(self.source, "capture"):
+            self.source.capture()
+        return self.source.latest(after=seq, timeout=0.5)
+
+    # --- the loop --------------------------------------------------------------------------
+
+    def _say(self, text: str) -> None:
+        self.log.appendleft(LogLine(self.clock(), text))
+
+    def update(self, now: Optional[float] = None) -> None:
+        now = self.clock() if now is None else now
+        dt = 0.0 if self._last_now is None else max(0.0, now - self._last_now)
+        self._last_now = now
+        if not self.threaded:
+            f = self.source.latest(after=self._last_seq)
+            if f is not None:
+                self._last_seq = f.seq
+                self._new = (f, self._process(f))
+        with self._new_lock:
+            new, self._new = self._new, None
+        if new is not None:
+            self._apply(*new)
+        if not self.paused:
+            self._acc += dt
+            while self._acc >= self.settings.tick_s:
+                self._acc -= self.settings.tick_s
+                self._tick(now)
+        else:
+            self.sync.watchdog(now)
+
+    def _apply(self, frame, snap: Snapshot) -> None:
+        was_healthy = self.snapshot.healthy if self.snapshot is not None else None
+        self.frame, self.snapshot = frame, snap
+        self._frame_times.append(frame.t)
+        walls_before, dynamic_before = set(self.engine.walls), set(self.engine.dynamic)
+        rep = self.sync.apply(snap)
+        if was_healthy is not None and was_healthy != snap.healthy:
+            self._say("Camera OK again" if snap.healthy else f"Stop: {snap.note}")
+        if rep.added or rep.removed:
+            parts = []
+            if rep.added:
+                parts.append(f"{len(rep.added)} cell{'s' * (len(rep.added) > 1)} blocked")
+            if rep.removed:
+                parts.append(f"{len(rep.removed)} freed")
+            self._say("Camera: " + ", ".join(parts))
+        appeared = (self.engine.walls - walls_before) | (self.engine.dynamic - dynamic_before - walls_before)
+        if appeared and self._change_t is None:
+            self._change_t = frame.t                     # something new is in the way: time the reroute
+
+    def _tick(self, now: float) -> None:
+        eng = self.engine
+        self.sync.watchdog(now)
+        before = eng.plan_version
+        eng.tick()
+        if eng.plan_version != before:
+            if self._change_t is not None:
+                self.latencies.append(now - self._change_t)
+                self._say(f"Rerouted {(now - self._change_t) * 1000:.0f} ms after the camera saw it")
+                self._change_t = None
+        elif self._change_t is not None and now - self._change_t > 2.0 and eng.plan_paths is not None:
+            self._change_t = None                            # the plan was still valid: nothing to reroute
+        if self.settings.keep_busy:
+            self._new_goals(now)
+
+    def shuffle_goals(self) -> None:
+        """A new free goal for every robot."""
+        eng = self.engine
+        for r in self.ids:
+            taken = eng.blocked | {g for q, g in eng.goals.items() if q != r} | {p for q, p in eng.pos.items() if q != r}
+            free = [(x, y) for y in range(eng.rows) for x in range(eng.cols) if (x, y) not in taken]
+            if free:
+                eng.set_goal(r, self.rng.choice(free))
+        self._change_t = None                            # a replan now is for the goals, not the camera
+        self._say("New goals")
+
+    def _new_goals(self, now: float) -> None:
+        eng = self.engine
+        bad = eng.blocked | set(eng.goals.values())
+        for r in self.ids:
+            idle = eng.pos[r] == eng.goals[r] and r not in eng.moving
+            if not idle:
+                self._arrived_at.pop(r, None)
+                continue
+            t0 = self._arrived_at.setdefault(r, now)
+            if now - t0 < self.settings.rest_s:
+                continue
+            free = [(x, y) for y in range(eng.rows) for x in range(eng.cols)
+                    if (x, y) not in bad and (x, y) not in eng.pos.values()]
+            if free:
+                eng.set_goal(r, self.rng.choice(free))
+                self._arrived_at.pop(r, None)
+                self._change_t = None
+                bad = eng.blocked | set(eng.goals.values())
+
+    # --- what the window shows ------------------------------------------------------------
+
+    @property
+    def camera_fps(self) -> float:
+        ts = list(self._frame_times)
+        return (len(ts) - 1) / (ts[-1] - ts[0]) if len(ts) > 2 and ts[-1] > ts[0] else 0.0
+
+    def frame_age(self, now: Optional[float] = None) -> float:
+        now = self.clock() if now is None else now
+        return now - self.frame.t if self.frame is not None else float("inf")
+
+    @property
+    def has_reference(self) -> bool:
+        return self.perception.reference is not None

@@ -72,6 +72,8 @@ class Renderer:
         self.origin = pose.centre
         self._build_table()
         self._marker_tex = {}
+        self._noise_bank = []
+        self._frames = 0
 
     # --- static table ------------------------------------------------------------
 
@@ -244,11 +246,18 @@ class Renderer:
             self._cover(mid, img, depth)
         for h in scene.hands:
             self._hand(h, img, depth)
-        out = img.astype(np.float32) * scene.gain
+        out = cv2.convertScaleAbs(img, alpha=scene.gain)
         if self.noise:
-            out += self.rng.normal(0, self.noise, out.shape).astype(np.float32)
-        out = cv2.GaussianBlur(np.clip(out, 0, 255).astype(np.uint8), (3, 3), 0.6)
-        return out
+            # sensor noise from a small bank of precomputed frames: drawing fresh noise
+            # for every pixel costs four times as much as the rest of the frame
+            if not self._noise_bank:
+                for _ in range(8):
+                    n = np.round(self.rng.normal(0, self.noise, out.shape)).clip(-255, 255)
+                    self._noise_bank.append((n.clip(0, None).astype(np.uint8), (-n).clip(0, None).astype(np.uint8)))
+            pos, neg = self._noise_bank[self._frames % len(self._noise_bank)]
+            out = cv2.subtract(cv2.add(out, pos), neg)
+        self._frames += 1
+        return cv2.GaussianBlur(out, (3, 3), 0.6)
 
 
 def default_rig(size=(1280, 720)):

@@ -97,7 +97,25 @@ There is no camera yet, so everything here is tested on rendered frames. A small
 - A lamp switched on at one side changes brightness unevenly, which reads as obstacles until the reference is retaken on an empty table.
 - Tall objects also block cells just behind them as seen from the camera. That's on the safe side.
 
-Next is M5: the live camera, with virtual robots drawn over the video.
+**M5's software is done; its real-camera checks are still open** ([live/](live/), [sources/camera.py](sources/camera.py), [scripts/live.py](scripts/live.py)). No camera has been connected yet, so everything below runs against a *virtual table*: the rendered rig from M4, running live, where boxes, a hand and covered markers are added by mouse or by a test.
+
+- **Camera source** ([sources/camera.py](sources/camera.py)). A capture thread keeps only the newest frame, stamped with the time it arrived, so perception never works through a queue of old frames. It asks the driver to switch off automatic exposure, white balance and focus, and reports what the driver accepted. A camera that stops sending frames is reopened.
+- **Virtual table** ([sources/virtual.py](sources/virtual.py)): the same interface, rendering about 30 frames a second, with an optional delay to stand in for a camera's exposure and transfer time.
+- **The live loop** ([live/app.py](live/app.py)). A perception thread turns the newest frame into a snapshot. The main loop applies it, ticks the engine 10 times a second with the planner in its own process, and gives robots new goals when they arrive. It measures how long each reroute takes, from the capture of the frame that showed a new obstacle to the new plan taking effect.
+- **The window** (`python scripts/live.py --virtual`, or `--device 0 --camera camera.json` with a camera) looks like the GIF above, with live status: camera frame rate, frame age, perception time and the last reroute time. B takes the reference photo, and goals can be dragged on the map. On the virtual table, a click puts a box down, holding H moves a hand, C covers two corner markers and L dims the light.
+- **Measured on the virtual table** (4 robots, 3–5 ticks per cell, a 60 ms simulated camera delay, a box dropped onto a route every 2.5 s for a minute): perception took 18 ms per frame (median), and frames were 98 ms old when used (median). From the camera seeing a new box to the new plan taking effect took 606 ms (median; 672 ms worst). Most of that is waiting: the replan starts where all robots stop, so robots first finish the moves they have started. Then one tick goes to submitting the job and one to collecting the result. The planning itself takes a few milliseconds. Robots never enter the blocked cell meanwhile.
+- **Camera latency tool** ([scripts/measure_latency.py](scripts/measure_latency.py)). It flips a patch on screen between black and white and times how long the camera takes to show each flip. That covers the part of the loop rendered frames can't: exposure, transfer and the driver. It's tested on synthetic data only.
+- **Tests** ([tests/test_live_app.py](tests/test_live_app.py), [tests/test_camera.py](tests/test_camera.py)) step the loop frame by frame on the virtual table:
+  - Cells start UNKNOWN, and robots wait until the table has been seen.
+  - A box dropped on a route makes the robots avoid it within 0.5 s; once the box is seen, the new plan follows within one engine tick plus one frame. Taking the box away frees the cell again.
+  - A hand hovering ahead of a robot makes those cells UNKNOWN; that robot holds, and a robot elsewhere carries on.
+  - Covering one corner marker changes nothing (three are enough). Covering two stops every robot until they are uncovered.
+  - A camera that goes quiet for longer than 0.5 s stops every robot.
+  - The window runs headless on the virtual table, and the camera source keeps only the newest frame and reconnects after a failure.
+
+**Still to do for M5,** with a camera: run the checks above on the real table and measure the real latency end to end. The scripts are ready: [scripts/calibrate.py](scripts/calibrate.py) for the rig, [scripts/measure_latency.py](scripts/measure_latency.py) for the camera, and [scripts/record_session.py](scripts/record_session.py) for the first real regression clips.
+
+**Known limit:** reroutes wait for moves already under way, so a slow robot adds up to one move's time to every reroute. Giving each robot its own cut point, as in Hönig et al. 2019, would shorten that. So would collecting the planner's result between engine ticks instead of on the next one.
 
 ## Run
 
@@ -137,7 +155,13 @@ Opens the simulator. Options: `--robots 8`, `--rows`, `--cols`, `--seed`, `--per
 python scripts/replay.py --synthetic
 ```
 
-Runs the rendered session through perception and the engine, and prints the time each stage takes. For a real clip: `python scripts/replay.py clip.avi --camera camera.json --reference reference.png --robots "0,4>11,4; 5,0>5,7"`.
+Runs the rendered session through perception and the engine, and prints the time each stage takes.
+
+```bash
+python scripts/live.py --virtual
+```
+
+The live window on the virtual table (no camera needed). With a calibrated camera: `python scripts/live.py --device 0 --camera camera.json`. `python scripts/measure_latency.py --device 0` measures the camera's own delay. For a real clip: `python scripts/replay.py clip.avi --camera camera.json --reference reference.png --robots "0,4>11,4; 5,0>5,7"`.
 
 ```bash
 python scripts/calibrate.py board --out board.png
