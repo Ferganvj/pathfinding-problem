@@ -26,6 +26,8 @@ reference behaviour), for what the realism effects in perception/synth.py expose
   occupied, which catches objects close in colour to the table.
 - `marker_retry`: a marker (robot or corner) missed in the full frame is looked
   for again, enlarged 2× with a finer detector, around where it was last seen.
+- `learned`: ask the trained floor model too (learn/), and combine both views by the
+  rule in learn/combine.py. Needs a model (`set_model`); without one nothing changes.
 
 The reference photo is taken only when the table is empty (`capture_reference`)
 and refreshed only after checking that it still is (`refresh_reference`):
@@ -68,6 +70,7 @@ class DetectParams:
     edge_frac: float = 0.02           # share of a cell's pixels on new edges that makes it occupied
     edge_spread_px: int = 4           # an edge this close to a cell boundary counts for both cells
     marker_retry: bool = False        # look again, enlarged, for markers that just went missing
+    learned: bool = False             # combine with the learned floor model (learn/combine.py)
 
 
 class Perception:
@@ -102,8 +105,91 @@ class Perception:
         self.last_obs: Optional[np.ndarray] = None
         self.last_topdown: Optional[np.ndarray] = None
         self.frame_no = 0
+        self.model = None                                   # learn.model.FloorModel, see set_model
+        self.shadow_model = None                            # a candidate that only watches (learn/improve.py)
+        self.normal_table = None                            # learn.anomaly.EmptyTable, from the reference frames
+        self.keep_features = False                          # compute tile features even without a model
+        self.guarded_cells: Iterable[Tuple[int, int]] = ()  # cells beside robots: the model may not free these
+        self.last_features: Optional[np.ndarray] = None     # tile features of the last frame
+        self.last_occupied: Optional[np.ndarray] = None     # what the classical comparison alone blocks
+        self.last_normal: Optional[np.ndarray] = None       # cells that pass the empty-table check
+        self.last_robot_mask: Optional[np.ndarray] = None
+        self.last_scores: Dict[str, np.ndarray] = {}        # the model's view of the last frame, per cell
+        self._ref_gray: Optional[np.ndarray] = None
         k = np.ones((3, 3), np.uint8)
         self._kernel = k
+
+    # --- the learned model ----------------------------------------------------------------
+
+    def set_model(self, model) -> None:
+        """Use a trained floor model (or None for none) from the next frame on."""
+        self.model = model
+        self.last_scores = {}
+
+    def forget_motion(self) -> None:
+        """Don't compare the next frame with the last one."""
+        self._prev_lab = None
+
+    def _wants_features(self) -> bool:
+        return self.keep_features or (self.p.learned and self.model is not None) or self.shadow_model is not None
+
+    def _features(self, lab, topdown_bgr, gain) -> np.ndarray:
+        from learn.features import tile_features
+        if self._ref_gray is None:
+            self._ref_gray = cv2.cvtColor(self.reference_bgr, cv2.COLOR_BGR2GRAY)
+        return tile_features(lab, self.reference, cv2.cvtColor(topdown_bgr, cv2.COLOR_BGR2GRAY), self._ref_gray, gain,
+                             self.spec.rows, self.spec.cols)
+
+    def _learn_normal(self, topdowns) -> None:
+        """Remember what the empty table looks like in every light it may get (learn/anomaly.py)."""
+        from learn.anomaly import EmptyTable, cast_shadows
+        rng = np.random.default_rng(0)
+        feats = []
+        for i in range(24):
+            td = topdowns[i % len(topdowns)]
+            light = 1.0 if i < 4 else float(rng.uniform(0.7, 1.1))
+            dark = td if i < 4 else cast_shadows(td, rng, light)
+            lab = self._lab(dark)
+            gain = light if i % 2 else 1.0                  # light the pipeline has, or hasn't, evened out
+            lab[..., 0] /= gain
+            feats.append(self._features(lab, dark, gain))
+        self.normal_table = EmptyTable.fit(np.stack(feats))
+
+    def _ask_model(self, obs, lab, gain, rmask, lost) -> np.ndarray:
+        from learn.combine import combine
+        from learn.features import to_cells
+        from learn.model import cell_scores
+        s = self.spec
+        f = self.last_features = self._features(lab, self.last_topdown, gain)
+        covered = cv2.resize(rmask.astype(np.float32), (f.shape[1], f.shape[0]), interpolation=cv2.INTER_AREA) > 0.02
+        f[covered] = 0                                      # under a robot: nothing to judge
+        if self.normal_table is None:
+            self._learn_normal([self.reference_bgr])
+        # Only cells the classical view blocks can be cleared, so only those need the check
+        # (all of them when the features are kept for labelled data).
+        check = np.ones((s.rows, s.cols), bool) if self.keep_features else self.last_occupied
+        self.last_normal = np.zeros((s.rows, s.cols), bool)
+        if check.any():
+            odd = self.normal_table.score(to_cells(f, s.rows, s.cols)[check])
+            self.last_normal[check] = np.where(to_cells(covered, s.rows, s.cols)[check], 0, odd).max(-1) <= 1
+        self.last_scores = {}
+        if self.shadow_model is not None:
+            b, c = cell_scores(self.shadow_model, f, s.rows, s.cols)
+            self.last_scores.update(shadow_block=b, shadow_clear=c)
+        if not (self.p.learned and self.model is not None):
+            return obs
+        block, clear = cell_scores(self.model, f, s.rows, s.cols)
+        near = lambda cells: self._around(cells)
+        out, cleared, added = combine(obs, block, clear, self.last_normal, self.model, self.filter.state == FREE,
+                                      near(self.guarded_cells), near([s.cell_of(*self._last_seen[m][1]) for m in lost]))
+        self.last_scores.update(block=block, clear=clear, cleared=cleared, added=added)
+        return out
+
+    def _around(self, cells) -> np.ndarray:
+        out = np.zeros((self.spec.rows, self.spec.cols), bool)
+        for x, y in cells:
+            out[max(y - 1, 0):max(y + 2, 0), max(x - 1, 0):max(x + 2, 0)] = True
+        return out
 
     # --- pieces ------------------------------------------------------------------------
 
@@ -227,7 +313,7 @@ class Perception:
             raise ValueError(f"reference is {topdown_bgr.shape[1]}×{topdown_bgr.shape[0]} px, expected {want[1]}×{want[0]}")
         self.reference_bgr = topdown_bgr.copy()
         self.reference = self._lab(topdown_bgr)
-        self._ref_grad = None
+        self._ref_grad = self._ref_gray = self.normal_table = None
         self.filter.reset()
 
     def _robot_mask(self, centres: Iterable[Tuple[float, float]], with_shadows: bool = True) -> np.ndarray:
@@ -294,7 +380,9 @@ class Perception:
             return False, "no frames"
         self.reference = np.median(np.stack(labs), 0).astype(np.float32)
         self.reference_bgr = np.median(np.stack(tds), 0).astype(np.uint8)
-        self._ref_grad = None
+        self._ref_grad = self._ref_gray = self.normal_table = None
+        if self._wants_features():
+            self._learn_normal(tds[:4])
         self.filter.reset()
         return True, f"reference taken from {len(labs)} frames"
 
@@ -320,7 +408,7 @@ class Perception:
             return False, f"table not empty: {busy} cells differ from the reference"
         self.reference = lab
         self.reference_bgr = self.last_topdown.copy()
-        self._ref_grad = None
+        self._ref_grad = self._ref_gray = self.normal_table = None
         return True, f"reference refreshed (brightness ×{g:.2f})"
 
     # --- the frame -------------------------------------------------------------------
@@ -418,7 +506,12 @@ class Perception:
         self._prev_lab, self._prev_mask = lab, rmask
         # no middle ground: a sliver of an obstacle in a cell still blocks it
         obs = np.where(frac < p.clear_frac, CLEAR, OCCUPIED).astype(np.uint8)
+        self.last_occupied, self.last_robot_mask = obs == OCCUPIED, rmask
         obs[moving] = MOVING
+        if self._wants_features():
+            t2 = time.perf_counter()
+            obs = self._ask_model(obs, lab, gain, rmask, lost)
+            timings["model"] = time.perf_counter() - t2
         self.last_obs = obs
         states = self.filter.update(obs)
         for m in lost:

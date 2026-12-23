@@ -227,6 +227,7 @@ The classical pipeline from M4–M5 stays as the baseline, the fallback and a cr
   - the model may clear a classical false positive (a shadow, say) only at high calibrated confidence, only after the slow "free" hysteresis, never next to a robot's committed moves, and never where a marker or the anomaly detector disagrees
   - a "robot" the model sees without a marker is never treated as free space: it becomes unknown, and a robot whose marker is lost is stopped
 - **Done when:** the learned source lowers the false-block rate without raising the missed-obstacle rate on the held-out set, and the robots still stop safely whenever the model is unsure or disagrees with the markers.
+- **Built (M7a, on rendered data).** The cell-level starting point above, as a numpy ensemble over 10 mm tiles, so no PyTorch or pretrained weights are needed yet. On 135 sealed sessions: missed cells 4.72 % → 0.12 %, false blocks 7.1 % → 3.6 %. *Done-when met on rendered data;* a real test set labelled by a person is still needed. Differences from the plan: the anomaly check keeps PatchCore's idea (a memory of normal patches) with hand-made features instead of a pretrained network, and shows itself the empty table under made-up shadows, because without that it vetoed every shadow. Larger models (MobileNetV3, DINOv2) wait for real footage to show they are needed.
 
 ### M8 · Continuous improvement (closed loop, gated)
 - **Collect:** log frames where the model is uncertain, where it disagrees with the markers or the classical pipeline, or where a human overrides it. Also log a random sample, so the data isn't biased toward hard cases.
@@ -235,6 +236,9 @@ The classical pipeline from M4–M5 stays as the baseline, the fallback and a cr
 - **Monitor:** the unknown rate and the disagreement rate, to catch drift.
 - **Not done live:** the model isn't updated online inside the control loop. Unchecked online learning can drift or forget earlier cases without anyone noticing, and the safety checks rely on predictable perception.
 - **Done when:** at least one full cycle (collect → retrain → gate → deploy) improves the measured metrics, and a deliberately worse model is rejected by the gate.
+- **Built (on the virtual table).** Collect, label, retrain, gate, trial, deploy, watch and roll back, all automatic. *Done-when met:* one full turn cut false blocks from 8.1 % to 6.6 % on sealed sessions with misses unchanged within noise, and a damaged model was refused. Labels never come from the model. Each cycle renders fresh gate sessions, so the test can't be worn out.
+- *Learned while building it:* (1) a candidate must be tuned to the live model's miss count, otherwise it buys fewer false blocks with a few more misses and the gate rightly refuses it; (2) conformal calibration needs at least 49 sessions with obstacles before it may clear anything at 2 % risk; (3) numpy's maths library slows training 8-fold when it uses all cores on small matrices.
+- **Open:** a labelled test set and gate sessions from a real camera.
 
 ## Not in v3's first steps
 - Continuous (non-grid) motion and detailed robot shapes.

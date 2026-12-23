@@ -150,12 +150,46 @@ The live window turns all four on. Results on the scripted 190-frame session, co
 
 - **Cardboard and grey boxes are never missed**, under any effect, with either setting. With the options on, pale boxes aren't missed either.
 - **The cost is false blocks and time.** On a clean image, the edge option adds about one false cell per frame: 145 of the 159 are next to a box, where an edge on a cell line counts for both cells. Under blur and the phone preset, the options add some false blocks too. That's the safe direction: a detour, not a collision. Perception takes about 8 ms more per frame.
-- **Box shadows stay the main source of false blocks** (shadows, phone, harsh), and the harsh preset still loses almost half of the robot markers. Telling a shadow from a dark object is what M7's learned model is for. The renderer can now generate labelled frames with shadows, light changes and pale objects for it.
+- **Box shadows stay the main source of false blocks** (shadows, phone, harsh), and the harsh preset still loses almost half of the robot markers. Telling a shadow from a dark object is what M7's learned model is for (below).
 - **Robots whose marker is lost before it was ever seen** read as obstacles (BLOCKED), which is just as safe as UNKNOWN. A test checks that a robot without a visible marker is never on a FREE cell.
 
-`python scripts/realism_report.py` prints the full table (every effect × box colour × setting). In the live window, `--realism phone` starts with a preset, 1–6 switch the effects, O changes the colour of boxes put down next, 7–0 switch the perception options and `--perception reference` starts with the M4 pipeline. [tests/test_realism.py](tests/test_realism.py) checks each effect and that each option fixes what it targets without missing an obstacle.
+`python scripts/realism_report.py` prints the full table (every effect × box colour × setting). In the live window, `--realism phone` starts with a preset, 1–6 switch the effects, O changes the colour of boxes put down next, 7–0 and M switch the perception options and `--perception reference` starts with the M4 pipeline. [tests/test_realism.py](tests/test_realism.py) checks each effect and that each option fixes what it targets without missing an obstacle.
 
 *Found while building this:* a real bug in the table pose, fixed outright. RANSAC's final pose comes from a minimal sample, so with exactly three corner markers visible, one good corner could land just outside its 3 px threshold, and the tracker, which needed all 12 corners as inliers, reported the pose lost. Every robot stopped for no reason. It showed under the phone preset while a hand covered the fourth marker, with every corner within 1.3 px of the truth. The pose is now refined first, and inliers are decided again against the refined pose.
+
+**M7a is done on rendered data: learned perception** ([learn/](learn/)). A small model answers one question for every 10 mm of the table: is this floor? It is trained on frames from the virtual table, which come with exact labels. It hasn't seen real footage yet.
+
+- **The model** ([learn/model.py](learn/model.py)): five small neural networks that vote, written in numpy. It trains in about 30 s on a laptop CPU and is 150 KB. It looks at how each tile differs from the empty-table photo in brightness, colour and *pattern*: a shadow dims the table's printed lines, an object hides them.
+- **Combination rule** ([learn/combine.py](learn/combine.py)). A cell is occupied if either the classical pipeline or the model says so, and UNKNOWN if the model suspects something. The model may overrule a classical "occupied" only if all five networks are sure about every tile, the cell passes the empty-table check, no robot has just lost its marker beside it, and the cell isn't being freed right beside a robot. The time filter then still wants 10 such frames in a row.
+- **Empty-table check** ([learn/anomaly.py](learn/anomaly.py)): learns what this table normally looks like when the reference photo is taken, shadows included, without any labels. It can only veto.
+- **How sure is sure enough** is set on held-out sessions with conformal risk control: on tables like those, the expected share of occupied cells cleared is at most 2 %.
+
+Single frames, on 135 sealed sessions that neither training nor tuning has seen (`python scripts/train_floor.py --report`):
+
+| Scenes | Occupied cells missed, classical → with model | Empty cells blocked, classical → with model |
+|---|---|---|
+| **All** (95 % interval) | **4.72 %** (4.0–5.5) → **0.12 %** (0.05–0.19) | **7.1 %** (6.4–7.8) → **3.6 %** (3.2–4.0) |
+| Boxes close to the table's colour | 13.5 % → 0.05 % | 8.5 % → 3.4 % |
+| Grey boxes | 1.3 % → 0 % | 8.3 % → 2.7 % |
+| Colours and sizes never trained on | 0 % → 0 % | 8.9 % → 4.2 % |
+| Shadows | 4.1 % → 0.13 % | 7.3 % → 3.1 % |
+| Phone stream | 5.1 % → 0.06 % | 8.6 % → 5.7 % |
+| Harsh light | 3.8 % → 0.66 % | 9.6 % → 6.7 % |
+
+Through the whole pipeline, on the scripted 190-frame session (`python scripts/realism_report.py --settings all model`), no obstacle was missed under any effect or box colour, with or without the model. False blocks with cardboard boxes went from 1173 to 285 with shadows, from 1272 to 664 with the phone preset and from 2002 to 1617 with the harsh one. The model adds about 9 ms per frame. `M` switches it in the live window.
+
+**M8 is done on the virtual table: the model improves itself while the system is used** ([learn/improve.py](learn/improve.py)). The live window does this by default (`--no-improve` turns it off):
+
+1. **Collect.** It saves the frames where the model overruled the classical view or wasn't sure, plus a few random ones.
+2. **Label**, with evidence the model had no part in ([learn/collect.py](learn/collect.py)). Learning from its own answers would only make it surer of its mistakes. On the virtual table the renderer knows the truth. With a real camera, accepted evidence is: a person's middle click ("the map is wrong here"), a new empty-table photo, table a real robot has just driven off, and colours no shadow could cause.
+3. **Retrain** after 60 new cases, in a low-priority background process, on the starting data plus every case so far. The new model is tuned to miss no more than the live one.
+4. **Gate** ([learn/gate.py](learn/gate.py)). On freshly rendered test sessions it must be significantly better at something and not worse on any kind of scene, and the scripted sessions must be flawless.
+5. **Trial.** It watches along for 300 frames without having a say, and fails if it keeps clearing a cell that holds an object.
+6. **Live,** automatically. It is watched for another 900 frames and taken back at once if it fails the same check.
+
+`python scripts/improve_demo.py` shows one full turn, starting from a model that has never seen a shadow or a phone-like stream. After two minutes of use (120 saved cases) it had replaced itself: on sealed sessions, false blocks went from 8.1 % to 6.6 %, and misses stayed the same within noise (0.09 % and 0.11 %). A deliberately damaged model was refused. While this was being built, the gate also turned away several candidates that traded a few more misses for fewer false blocks, as it should.
+
+What none of this changes: the shield, the time filter and the combination rule work the same whichever model is live. What is still open: everything here is learned and tested on rendered frames, and on a real camera steps 2 to 4 need a test set labelled by a person.
 
 **Still to do for M5,** with a camera: run the checks above on the real table and measure the real latency end to end. The scripts are ready: [scripts/calibrate.py](scripts/calibrate.py) for the rig, [scripts/measure_latency.py](scripts/measure_latency.py) for the camera, and [scripts/record_session.py](scripts/record_session.py) for the first real regression clips.
 

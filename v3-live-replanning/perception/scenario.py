@@ -145,7 +145,7 @@ def hand_cells(spec: TableSpec, pose: Pose, hand: Hand) -> np.ndarray:
     return _raster(spec, [_to_table(pose.centre, P)])
 
 
-def score_session(truth, frames, params=None, rig=None):
+def score_session(truth, frames, params=None, rig=None, model=None):
     """Run perception over the session and check every frame against the truth.
 
     Returns lists of (frame, cell) for obstacle cells reported FREE ("missed") and
@@ -157,6 +157,7 @@ def score_session(truth, frames, params=None, rig=None):
     from world import BLOCKED, FREE, UNKNOWN
     SPEC, CAM, POSE = rig or default_rig()
     per = Perception(SPEC, CAM, params or DetectParams())
+    per.set_model(model)                             # only used with params.learned
     ok, msg = per.capture_reference(frames[:REFERENCE_FRAMES])
     assert ok, msg
     last_hand = {}

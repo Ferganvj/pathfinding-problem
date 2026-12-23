@@ -28,6 +28,7 @@ class Frame:
     seq: int                 # increases by one per frame captured
     t: float                 # time.monotonic() when it was captured
     image: np.ndarray
+    objects: Optional[np.ndarray] = None    # virtual table only: which pixels show an object (exact labels)
 
 
 class CameraSource:

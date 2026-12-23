@@ -98,9 +98,10 @@ class VirtualTable:
             scene = self.scene
         with self._lock:                                   # realism can change from the UI thread
             img = self.renderer.render(scene)
+            objects = self.renderer.last_objects
         with self._cond:
             self._seq += 1
-            f = Frame(self._seq, self.clock() if t is None else t, img)
+            f = Frame(self._seq, self.clock() if t is None else t, img, objects)
             self._pending.append(f)
             self._release()
             self._cond.notify_all()

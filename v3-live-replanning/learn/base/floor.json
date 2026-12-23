@@ -1,0 +1,50 @@
+{
+  "base_data": "c9674ffd8856e6776247a3fd618ac57609df0a96997594f0cc5ee620dfea73cf",
+  "calibration": {
+    "block_above": 0.9909856915473938,
+    "clear_below": 0.5,
+    "risk": 0.02,
+    "sessions": 56,
+    "temperature": 0.9170040432046712,
+    "unknown_above": 0.9322239756584167
+  },
+  "code": "3c1796f",
+  "features": [
+    "light",
+    "light3",
+    "light7",
+    "colour_a",
+    "colour_b",
+    "colour",
+    "colour3",
+    "rough",
+    "pattern_slope",
+    "pattern_match",
+    "pattern_left",
+    "pattern_ref",
+    "edges",
+    "edges3",
+    "gain",
+    "light_l",
+    "colour_l",
+    "light_r",
+    "colour_r",
+    "light_u",
+    "colour_u",
+    "light_d",
+    "colour_d",
+    "light_far_l",
+    "light_far_r",
+    "light_far_u",
+    "light_far_d"
+  ],
+  "live_cases": 0,
+  "seed": 0,
+  "settings": {
+    "epochs": 12,
+    "members": 5
+  },
+  "sha256": "5a2221cd29fffb5843ee3735d74ecdf7fa7fe7dc98a84786a1faf874394a5735",
+  "tiles": 700000,
+  "trained": "2026-12-24 00:46"
+}

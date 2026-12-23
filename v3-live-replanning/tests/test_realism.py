@@ -161,6 +161,6 @@ def test_live_app_switches_perception_options():
 
 def test_the_live_window_runs_with_realism_and_the_reference_pipeline(tmp_path):
     from scripts import live
-    live.main(["--virtual", "--realism", "phone", "--perception", "reference", "--frames", "60",
+    live.main(["--virtual", "--no-improve", "--realism", "phone", "--perception", "reference", "--frames", "60",
                "--screenshot", str(tmp_path / "w.png")])
     assert (tmp_path / "w.png").exists()

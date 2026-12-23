@@ -18,6 +18,8 @@ Keys
   Esc          quit
   Drag a goal ring on the map to move it.
   7 8 9 0      perception options: local lighting, robot shadows, new edges, marker retry
+  M            the learned floor model on or off
+  Middle click on a map cell: "the map is wrong here" (a training case)
 Virtual table only (mouse on the camera view)
   Left click   put a box down          Right click   take a box away
   Hold H       a hand follows the mouse
@@ -35,6 +37,10 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from learn import one_thread  # noqa: E402
+
+one_thread()                                                # before numpy is imported: see learn/__init__.py
 
 
 def main(argv=None):
@@ -57,7 +63,11 @@ def main(argv=None):
     ap.add_argument("--realism", default="off", choices=["off", "indoor", "phone", "harsh"],
                     help="virtual table: how real the rendered camera looks (1-6 switch effects)")
     ap.add_argument("--perception", default="all", choices=["all", "reference"],
-                    help="all options on (default) or the M4 reference pipeline (7-0 switch options)")
+                    help="all options on (default) or the M4 reference pipeline (7-0 and M switch options)")
+    ap.add_argument("--no-improve", action="store_true",
+                    help="don't collect cases and retrain the floor model in the background")
+    ap.add_argument("--learn-dir", default=str(Path(__file__).resolve().parent.parent / "data" / "learn"),
+                    help="where cases and model versions are kept")
     ap.add_argument("--frames", type=int, default=0, help="quit after this many window frames (for tests)")
     ap.add_argument("--screenshot", help="save the last window frame to this PNG")
     args = ap.parse_args(argv)
@@ -86,7 +96,8 @@ def main(argv=None):
     worker = PlannerWorker(budget_s=args.budget_ms / 1000)
     worker.wait_ready()
     settings = LiveSettings(robots=args.robots, seed=args.seed, cut=args.cut, eager=not args.no_eager,
-                            horizon=args.horizon, predict=args.predict)
+                            horizon=args.horizon, predict=args.predict,
+                            improve_dir=None if args.no_improve else args.learn_dir)
     if args.perception == "reference":
         from perception.pipeline import DetectParams
         settings.detect = DetectParams()
@@ -103,7 +114,7 @@ def main(argv=None):
     gc.freeze()
     from perception.synth import Realism as _R
     effect_keys = dict(zip([pygame.K_1, pygame.K_2, pygame.K_3, pygame.K_4, pygame.K_5, pygame.K_6], _R.EFFECTS))
-    perception_keys = dict(zip([pygame.K_7, pygame.K_8, pygame.K_9, pygame.K_0], LiveApp.PERCEPTION_OPTIONS))
+    perception_keys = dict(zip([pygame.K_7, pygame.K_8, pygame.K_9, pygame.K_0, pygame.K_m], LiveApp.PERCEPTION_OPTIONS))
     dragging_goal = None
     hand_on = False
     covered = dimmed = False
@@ -149,6 +160,8 @@ def main(argv=None):
                     source.set_hand(None)
                 elif ev.type == pygame.MOUSEBUTTONDOWN:
                     cell = view.screen_to_cell(ev.pos)
+                    if cell is not None and ev.button == 2:
+                        app.correct(cell)
                     if cell is not None and ev.button == 1:
                         dragging_goal = next((r for r in app.ids if app.engine.goals[r] == cell), None)
                     px = view.screen_to_image(ev.pos)
@@ -179,16 +192,17 @@ def main(argv=None):
             ms = f"{snap.timings['total'] * 1000:.0f} ms" if snap is not None and "total" in snap.timings else "–"
             info = f"camera {app.camera_fps:.0f} fps, {app.frame_age() * 1000:.0f} ms old · perception {ms}{lat}"
             status += f" · {app.modes}"
-            helpers = "B reference · Space pause · G goals · K cut · E eager · F predict · 7–0 perception · drag a goal ring"
+            helpers = "B reference · Space pause · G goals · K cut · E eager · F predict · 7–0, M perception · drag a goal ring · middle-click: map wrong here"
             if args.virtual:
                 helpers += " · click/right-click: box · H hand · C cover · L light · 1–6 realism · O colour"
             opts = ", ".join(o.replace("robot_", "").replace("marker_", "") for o in app.perception_options()) or "none"
             caption = (f"Virtual table · realism: {', '.join(source.realism.active()) or 'off'} · boxes: "
                        f"{source.box_colour}" if args.virtual else f"Camera {args.device}") + f" · perception: {opts}"
+            learning = [f"Learning: {app.improver.state}"] if app.improver is not None else []
             view.draw(screen, app.frame.image if app.frame is not None else None, snap, app.engine,
                       app.perception.tracker.pose, status=status, info=info,
                       caption=caption,
-                      log=[line.text for line in app.log], help_line=helpers)
+                      log=learning + [line.text for line in app.log], help_line=helpers)
             pygame.display.flip()
             clock.tick(args.fps)
             frames += 1

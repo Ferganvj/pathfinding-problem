@@ -188,7 +188,7 @@ def test_threaded_loop_on_a_live_virtual_table():
 def test_the_live_window_runs_headless_on_the_virtual_table(tmp_path):
     from scripts import live
     shot = tmp_path / "live.png"
-    live.main(["--virtual", "--frames", "120", "--screenshot", str(shot)])
+    live.main(["--virtual", "--no-improve", "--frames", "120", "--screenshot", str(shot)])
     assert shot.exists() and shot.stat().st_size > 10_000
 
 

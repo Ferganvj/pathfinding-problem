@@ -50,9 +50,11 @@ class LiveSettings:
     eager: bool = True                   # plan between ticks too, not only on them (engine.service())
     horizon: int = 2                     # moves each robot commits to while the planner works
     predict: bool = False                # plan around where moving things are heading (world/tracks.py)
+    improve_dir: Optional[str] = None    # keep learning while running, with cases and models in this folder
+    improve: Optional[object] = None     # learn.improve.ImproveSettings, or None for its defaults
     # perception options (perception/pipeline.py); the measured-best set is on, each can be switched
     detect: DetectParams = field(default_factory=lambda: DetectParams(
-        lighting="local", robot_shadows=True, edges=True, marker_retry=True))
+        lighting="local", robot_shadows=True, edges=True, marker_retry=True, learned=True))
 
 
 @dataclass
@@ -71,6 +73,7 @@ class LiveApp:
         self.threaded = threaded
         self.perception = Perception(spec, cam, st.detect)
         self._per_lock = threading.Lock()
+        self.improver = None                                # learn.improve.SelfImprover, once started
         self.rng = random.Random(st.seed)
         if robots is None:
             cells = [(x, y) for y in range(spec.rows) for x in range(spec.cols)]
@@ -82,6 +85,14 @@ class LiveApp:
                                  planner=planner or deterministic_planner(2000),
                                  speeds={r: self.rng.randint(*st.speeds) for r in self.ids},
                                  cut=st.cut, horizon=st.horizon)
+        if st.improve_dir is not None:
+            from learn.improve import SelfImprover
+            self.improver = SelfImprover(self.perception, st.improve_dir, st.improve, say=self._say_later)
+        elif st.detect.learned:
+            from learn.registry import BASE
+            from learn.model import FloorModel
+            if BASE.exists():
+                self.perception.set_model(FloorModel.load(BASE))
         self.sync = MapSync(self.engine, stale_s=st.stale_s, predict=st.predict, tick_s=st.tick_s)
         self.snapshot: Optional[Snapshot] = None
         self.frame = None                                   # the frame the snapshot came from
@@ -103,7 +114,10 @@ class LiveApp:
 
     def _process(self, frame) -> Snapshot:
         with self._per_lock:
-            return self.perception.process(frame.image, frame.t)
+            snap = self.perception.process(frame.image, frame.t)
+            if self.improver is not None:
+                self.improver.after_frame(frame, snap)
+            return snap
 
     def _perceive_loop(self) -> None:
         while not self._stop.is_set():
@@ -129,22 +143,32 @@ class LiveApp:
         if self._thread is not None:
             self._thread.join(timeout=2.0)
             self._thread = None
+        if self.improver is not None:
+            self.improver.close()
         if self.threaded:
             self.source.stop()
 
     def capture_reference(self, timeout: float = 3.0) -> Tuple[bool, str]:
         """Take the empty-table reference from the next few frames."""
-        frames, seq = [], self._last_seq
+        frames, seq, first = [], self._last_seq, None
         deadline = self.clock() + timeout
         while len(frames) < self.settings.reference_frames and self.clock() < deadline:
             f = self.source.latest(after=seq, timeout=0.2) if self.threaded else self._capture_now(seq)
             if f is not None:
                 frames.append(f.image)
-                seq = f.seq
+                first, seq = first or f, f.seq
         if len(frames) < self.settings.reference_frames:
             return False, "not enough frames from the camera"
         with self._per_lock:
-            ok, why = self.perception.capture_reference(frames)
+            per = self.perception
+            if self.improver is not None and per.reference is not None and per.process(first.image, first.t).healthy:
+                before = per.last_features, per.last_occupied, per.last_normal    # as the old reference shows it
+            else:
+                before = None
+            ok, why = per.capture_reference(frames)
+            if ok and before is not None:                 # accepted: so that was an empty table in today's light
+                per.last_features, per.last_occupied, per.last_normal = before
+                self.improver.collector.add_empty(per, first.t)
         self._say("Reference taken" if ok else f"Reference refused: {why}")
         return ok, why
 
@@ -157,6 +181,22 @@ class LiveApp:
 
     def _say(self, text: str) -> None:
         self.log.appendleft(LogLine(self.clock(), text))
+
+    def _say_later(self, text: str) -> None:
+        """From the perception thread."""
+        self._say(text)
+
+    def correct(self, cell: Cell) -> Optional[str]:
+        """A person says the map is wrong about a cell. It becomes a training case; the map itself isn't overruled."""
+        if self.improver is None or self.snapshot is None or not self.snapshot.healthy:
+            return None
+        is_floor = self.snapshot.states[cell[1], cell[0]] != 0                 # shown blocked: they say it's floor
+        with self._per_lock:
+            if not self.improver.collector.add_correction(self.perception, cell, is_floor, self.snapshot.t):
+                return None
+        what = "table" if is_floor else "an object"
+        self._say(f"Noted: cell {cell[0]},{cell[1]} is {what}")
+        return what
 
     def update(self, now: Optional[float] = None) -> None:
         now = self.clock() if now is None else now
@@ -206,7 +246,7 @@ class LiveApp:
         self.settings.predict = self.sync.predict = on
         self._say(f"Prediction {'on' if on else 'off'}")
 
-    PERCEPTION_OPTIONS = ("lighting", "robot_shadows", "edges", "marker_retry")
+    PERCEPTION_OPTIONS = ("lighting", "robot_shadows", "edges", "marker_retry", "learned")
 
     def toggle_perception(self, option: str) -> bool:
         """Switch one perception option; returns whether it is now on."""
@@ -249,8 +289,13 @@ class LiveApp:
         if appeared and self._change_t is None:
             self._change_t = frame.t                     # something new is in the way: time the reroute
 
+    def _guard(self) -> None:
+        """Tell perception which cells robots are in or moving into: the model may not free cells beside them."""
+        self.perception.guarded_cells = [c for cells in self.engine.occupied().values() for c in cells]
+
     def _tick(self, now: float) -> None:
         eng = self.engine
+        self._guard()
         self.sync.watchdog(now)
         before = eng.plan_version
         eng.tick()

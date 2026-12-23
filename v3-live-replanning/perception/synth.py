@@ -122,6 +122,7 @@ class Renderer:
         self._marker_tex = {}
         self._noise_bank = []
         self._frames = 0
+        self.last_objects: Optional[np.ndarray] = None
 
     # --- static table ------------------------------------------------------------
 
@@ -356,6 +357,7 @@ class Renderer:
             self._cover(mid, img, depth)
         for h in scene.hands:
             self._hand(h, img, depth)
+        self.last_objects = depth < self.t_table - 1e-6      # truth: pixels that don't show the table top
         rz = self.realism
         gain = scene.gain
         if rz.shadows or rz.uneven or rz.flicker:
