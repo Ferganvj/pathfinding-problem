@@ -50,6 +50,8 @@ def safe_tick(eng):
         if r in eng.moving:
             to = eng.moving[r][2]
             assert abs(to[0] - eng.pos[r][0]) + abs(to[1] - eng.pos[r][1]) == 1, (r, eng.pos[r], to)
+            if r in rep.moved:                                           # whatever was forecast
+                assert to not in eng.passing, (r, "moved into a moving obstacle", to)
             if r in before_moving and eng.pos[r] == before_pos[r]:      # still on the same move
                 assert to == before_moving[r], (r, "changed target mid-move")
     return rep
@@ -369,6 +371,16 @@ class RandomLiveEvents(RuleBasedStateMachine):
         x, y = self.cells[i]
         cells = [(x, y)] + ([(min(x + 1, 7), y)] if step else [])
         self.eng.set_obstacles(cells)
+
+    @rule(i=st.integers(0, 47), dx=st.integers(-1, 1), dy=st.integers(-1, 1), pace=st.integers(1, 6),
+          wrong=st.booleans())
+    def person_heading_somewhere(self, i, dx, dy, pace, wrong):
+        """A moving obstacle with a forecast; `wrong` forecasts have nothing to do with where it is."""
+        x, y = self.cells[i]
+        windows = [((x + dx * k, y + dy * k), k * pace, (k + 2) * pace) for k in range(6)]
+        if wrong:
+            windows = [((7 - cx, 5 - cy), a, b + 3) for (cx, cy), a, b in windows]
+        self.eng.set_obstacles([], [(x, y)], windows)
 
     @rule()
     def person_leaves(self):

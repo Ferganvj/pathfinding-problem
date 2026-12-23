@@ -429,4 +429,4 @@ class Perception:
         timings["total"] = time.perf_counter() - t0
         note = f"brightness ×{g:.2f}" if abs(g - 1) > 0.05 else ""
         return Snapshot(t, self.frame_no, states, robots=robots, lost_robots=sorted(lost), healthy=True,
-                        timings=timings, note=note)
+                        seen_now=obs != CLEAR, timings=timings, note=note)

@@ -37,7 +37,7 @@ def _worker_main(jobs, results, budget_s: float, max_nodes: Optional[int]) -> No
         job_id, rows, cols, blocked, agents = job
         key = (rows, cols, tuple(blocked), tuple(agents))
         grid = G(rows, cols, {tuple(c) for c in blocked})
-        robots = [A(i, tuple(s), tuple(g)) for i, s, g in agents]
+        robots = [A(i, tuple(s), tuple(g), frozenset(avoid)) for i, s, g, avoid in agents]
         lacam = kept[1] if kept is not None and kept[0] == key else None
         r, search = plan(grid, robots, budget_s, lacam, max_nodes=max_nodes)
         kept = (key, search) if search is not None else None
@@ -79,7 +79,7 @@ class PlannerWorker:
     def submit(self, job_id: int, grid: Grid, agents: Sequence[Agent]) -> None:
         """Send one job. Only one job is in flight; a new submit replaces the one awaited."""
         self.jobs.put((job_id, grid.rows, grid.cols, sorted(grid.blocked),
-                       [(a.id, a.start, a.goal) for a in agents]))
+                       [(a.id, a.start, a.goal, tuple(sorted(a.avoid))) for a in agents]))
         self._pending = (job_id, time.monotonic())
 
     def poll(self, tick=None) -> Optional[Tuple[int, PlanResult]]:

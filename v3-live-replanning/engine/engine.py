@@ -118,15 +118,20 @@ class Engine:
         while they last.
         """
         new = {tuple(c) for c in cells if self._inside(c) and tuple(c) not in self.pos.values()}
-        if new != self.dynamic:
-            freed = bool(self.dynamic - new)
-            self.dynamic = new
-            self.blocked = self.walls | self.dynamic
-            self._map_changed()
-            if freed:
-                self._try_improve = True
+        if self._set_dynamic(new):
             self._event("obstacles", cells=sorted([list(c) for c in new]))
         return new
+
+    def _set_dynamic(self, new: Set[Cell]) -> bool:
+        if new == self.dynamic:
+            return False
+        freed = bool(self.dynamic - new)
+        self.dynamic = new
+        self.blocked = self.walls | self.dynamic
+        self._map_changed()
+        if freed:
+            self._try_improve = True
+        return True
 
     def set_goal(self, robot: str, cell: Cell) -> bool:
         """Give a robot a new goal. Refused for a blocked cell or another robot's goal."""
@@ -452,6 +457,9 @@ class Engine:
                     eng.delay(e["robot"], e["ticks"])
                 elif e["kind"] == "obstacles":
                     eng.set_obstacles([tup(c) for c in e["cells"]])
+                elif e["kind"] == "forecast":
+                    eng.set_obstacles([tup(c) for c in e["cells"]], [tup(c) for c in e["moving"]],
+                                      [(tup(c), a, b) for c, a, b in e["forecast"]])
                 elif e["kind"] == "move_robot":
                     eng.move_robot(e["robot"], tup(e["cell"]))
                 elif e["kind"] == "service":

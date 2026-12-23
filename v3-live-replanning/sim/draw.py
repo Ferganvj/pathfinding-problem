@@ -16,6 +16,7 @@ PAGE, PANEL, LINE = (246, 247, 249), (255, 255, 255), (227, 230, 234)
 INK, SUB, GRIDC, BORDER = (31, 35, 40), (89, 99, 110), (233, 236, 239), (201, 206, 212)
 WALL, WALL_EDGE, HATCH = (243, 244, 246), (140, 148, 158), (188, 194, 201)
 PERSON, PERSON_CELL = (75, 85, 99), (226, 229, 233)
+HEADING = (196, 150, 72)                                   # where the person is heading: muted amber, more solid = sooner
 CHIP_STRONG, CHIP_STRONG_EDGE = (238, 241, 244), (200, 205, 211)
 # v2's robot colours, checked for colour-blind separation and contrast on white.
 ROBOT_COLOURS = ["#2563b8", "#d0611a", "#0a9384", "#b07f0a", "#8645b8", "#3f8f22", "#5a4fd0", "#c03a32"]
@@ -183,6 +184,11 @@ class Renderer:
 
         layer = self._layer
         layer.fill((0, 0, 0, 0))
+        for c, windows in eng.forecast.items():            # where the person is heading; sooner is stronger
+            if c not in eng.walls and c not in eng.passing:
+                soon = max(0.0, 1.0 - max(0, min(a for a, _ in windows) - eng.tick_no) / 15)
+                pygame.draw.rect(layer, HEADING + (int(30 + 80 * soon),),
+                                 self.cell_rect(*c).inflate(-self.px(2), -self.px(2)), border_radius=self.px(4))
         here = {r: app.robot_xy(r) for r in app.ids}
         for r in app.ids:
             c = self.colour[r]
@@ -266,7 +272,7 @@ class Renderer:
         k = self.k
         items = [("robot", "Robot"), ("held", "Holding"), ("goal", "Goal"), ("temp", "Goal blocked: waiting spot"),
                  ("ahead", "Route ahead"), ("done", "Route travelled"), ("old", "Previous route"), None,
-                 ("wall", "Wall"), ("new", "Just drawn"), ("erased", "Just erased"), ("person", "Person (moving obstacle)")]
+                 ("wall", "Wall"), ("new", "Just drawn"), ("erased", "Just erased"), ("person", "Person"), ("heading", "Heading there")]
         lx, ly = self.gx, self.gy + self.gh + 20
         for it in items:
             if it is None:
@@ -300,10 +306,14 @@ class Renderer:
             elif kind == "person":
                 pygame.draw.rect(s, PERSON_CELL, (cx - self.px(9), cy - self.px(9), self.px(18), self.px(18)), border_radius=self.px(3))
                 self.person_icon(s, (cx, cy + self.px(2)), size=0.5)
+            elif kind == "heading":
+                box = pygame.Surface((self.px(18), self.px(18)), pygame.SRCALPHA)
+                pygame.draw.rect(box, HEADING + (85,), box.get_rect(), border_radius=self.px(3))
+                s.blit(box, (cx - self.px(9), cy - self.px(9)))
             r = self.text(s, label, self.f_small, INK, (lx + 22, ly + 2))
             lx = r.right / k + 18
         hint = ("Left-drag: draw walls  ·  Right-drag: erase  ·  Drag a robot or goal to move it  ·  "
-                "Space: pause  ·  P: person  ·  R: restart  ·  N: new layout  ·  K: cut mode  ·  E: eager")
+                "Space: pause  ·  P: person  ·  R: restart  ·  N: new layout  ·  K: cut mode  ·  E: eager  ·  F: predict")
         self.text(s, self.app.notice or hint, self.f_small, INK if self.app.notice else SUB, (self.gx, ly + 28))
 
     def side_panel(self, s):

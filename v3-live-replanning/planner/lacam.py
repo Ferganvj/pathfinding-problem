@@ -19,6 +19,9 @@ v3 additions:
 - No swaps and no rotations: a move that would close a loop of robots, each
   entering the cell the next one is leaving, is never generated, so plans are
   safe for the dependency-graph executor (see cbs.py).
+- Moving obstacles (M5b): a robot's `avoid` set lists (cell, t) pairs it must stay
+  out of. While any are left, a configuration at another time is another state;
+  after the last one, time no longer matters. Without them nothing changes.
 - Resumable: `run(deadline)` can stop at a deadline and continue later from
   where it left off, as long as the map and robots haven't changed.
 """
@@ -57,6 +60,7 @@ class _High:
     parent: Optional["_High"]
     order: List[int]
     priorities: List[float]
+    t: int = 0                      # steps from the start, capped once no `avoid` entry is left
     tree: Deque[_Low] = field(default_factory=deque)
 
 
@@ -78,10 +82,14 @@ class LaCAM:
         self.goals: Config = tuple(a.goal for a in agents)
         self.dists = [dists[a.id] for a in agents]
         self.rng = random.Random(seed)
+        self.avoid = [a.avoid for a in agents]
+        self.t_cap = 1 + max((t for s in self.avoid for _, t in s), default=-1)
+        # from this step on, every robot may stay on its goal for good
+        self.t_goals = 1 + max((t for a in agents for c, t in a.avoid if c == a.goal), default=-1)
         start: Config = tuple(a.start for a in agents)
         root = self._node(start, None)
         self.open = [root]
-        self.explored: Dict[Config, _High] = {start: root}
+        self.explored: Dict[Tuple[Config, int], _High] = {(start, 0): root}
         self.result.nodes_generated = 1
 
     # --- public -----------------------------------------------------------------
@@ -106,7 +114,7 @@ class LaCAM:
                 if time.monotonic() > deadline or stop_at is not None and self.result.nodes_expanded >= stop_at:
                     return self.result
                 node = self.open[-1]
-                if node.config == self.goals:
+                if node.config == self.goals and node.t >= self.t_goals:
                     self._finish(node)
                     return self.result
                 if not node.tree:
@@ -123,12 +131,13 @@ class LaCAM:
                 new = self._generate(node, low)
                 if new is None:
                     continue
-                seen = self.explored.get(new)
+                key = (new, min(node.t + 1, self.t_cap))
+                seen = self.explored.get(key)
                 if seen is not None:
                     self.open.append(seen)
                     continue
                 child = self._node(new, node)
-                self.explored[new] = child
+                self.explored[key] = child
                 self.open.append(child)
                 self.result.nodes_generated += 1
             self.result.status = "no_solution"
@@ -152,7 +161,7 @@ class LaCAM:
             prio = [parent.priorities[i] + 1 if config[i] != self.goals[i]
                     else parent.priorities[i] - int(parent.priorities[i]) for i in range(n)]
         order = sorted(range(n), key=lambda i: (-prio[i], i))
-        node = _High(config, parent, order, prio)
+        node = _High(config, parent, order, prio, 0 if parent is None else min(parent.t + 1, self.t_cap))
         node.tree.append(_Low(None, -1, None, 0))
         return node
 
@@ -172,14 +181,17 @@ class LaCAM:
                 return None
             q_to[i] = v
             occ_next[v] = i
+        t = node.t + 1 if node.t < self.t_cap else None              # None: no `avoid` entry applies any more
         for i in node.order:
             if q_to[i] is None:
-                self._pibt(i, q_from, q_to, occ_now, occ_next)
+                self._pibt(i, q_from, q_to, occ_now, occ_next, t)
         if not _valid_step(q_from, q_to, self._moves):
+            return None
+        if t is not None and any((c, t) in self.avoid[i] for i, c in enumerate(q_to)):
             return None
         return tuple(q_to)
 
-    def _pibt(self, i, q_from, q_to, occ_now, occ_next) -> bool:
+    def _pibt(self, i, q_from, q_to, occ_now, occ_next, t=None) -> bool:
         dist = self.dists[i]
         cands = self._moves(q_from[i])
         self.rng.shuffle(cands)
@@ -187,13 +199,15 @@ class LaCAM:
         for v in cands:
             if v in occ_next:
                 continue
+            if t is not None and (v, t) in self.avoid[i]:
+                continue
             if _closes_cycle(i, v, q_from, q_to, occ_now):
                 continue
             q_to[i] = v
             occ_next[v] = i
             j = occ_now.get(v)
             if j is not None and j != i and q_to[j] is None:
-                if not self._pibt(j, q_from, q_to, occ_now, occ_next):
+                if not self._pibt(j, q_from, q_to, occ_now, occ_next, t):
                     continue
             return True
         q_to[i] = q_from[i]

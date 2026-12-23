@@ -43,6 +43,7 @@ class ScriptedPerson:
         self.left = 0                      # ticks until the current step lands
         self.target = 1                    # index into ends
         self.route: List[Cell] = []
+        self.waited = 0                    # ticks spent waiting for a robot to clear the next cell
 
     def cells(self) -> Set[Cell]:
         return {self.cell} | ({self.next} if self.next else set())
@@ -70,6 +71,7 @@ class ScriptedPerson:
         if self.cell == goal or (near and goal in robots):      # a robot parked on the end: turn back here
             self.target = 1 - self.target
             goal = self.ends[self.target]
+            self.route = []                 # the old route ends here: plan the way back
         if (not self.route or self.route[0] != self.cell or any(c in walls for c in self.route)
                 or any(busy(c) for c in self.route[1:3])):
             around = _route(self.rows, self.cols, walls | (set(robots) - {goal}), self.cell, goal)
@@ -78,6 +80,7 @@ class ScriptedPerson:
             return
         nxt = self.route[1]
         if busy(nxt):
+            self.waited += 1
             return                         # a robot is there and there's no way round: wait
         self.route = self.route[1:]
         self.next, self.left = nxt, self.step_ticks

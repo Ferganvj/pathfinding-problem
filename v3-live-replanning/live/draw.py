@@ -158,6 +158,16 @@ class LiveView:
                     pygame.draw.rect(screen, UNKNOWN_EDGE, rect, k)
                 else:
                     pygame.draw.rect(screen, GRIDC, rect, k)
+        now = eng.tick_no
+        for (x, y), windows in getattr(eng, "forecast", {}).items():   # sooner is stronger
+            if (x, y) not in eng.walls:
+                soon = max(0.0, 1.0 - max(0, min(a for a, _ in windows) - now) / 15)
+                tint = pygame.Surface((cell, cell), pygame.SRCALPHA)
+                tint.fill(UNKNOWN_EDGE + (int(25 + 75 * soon),))
+                screen.blit(tint, (gx0 + x * cell, gy0 + y * cell))
+        for x, y in getattr(eng, "passing", ()):
+            if (x, y) not in eng.walls:
+                pygame.draw.rect(screen, UNKNOWN_EDGE, (gx0 + x * cell, gy0 + y * cell, cell, cell), 2 * k)
         if snap is not None:
             for mid, r in snap.robots.items():
                 pygame.draw.circle(screen, REAL_ROBOT, self.gc(r.cell), int(cell * 0.32))
@@ -187,7 +197,7 @@ class LiveView:
             self.text(screen, rid, self.f_label, (255, 255, 255), c, "center")
         pygame.draw.rect(screen, BORDER, (gx0, gy0, gw, gh), k)
         ly = gy0 + gh + 22 * k
-        items = [("Blocked", "wall"), ("Unknown: robots keep out", "unknown"), ("Real robot (camera)", "real"),
+        items = [("Blocked", "wall"), ("Unknown: robots keep out", "unknown"), ("Where it is heading", "heading"), ("Real robot (camera)", "real"),
                  ("Virtual robot · goal ring", "virtual"), ("Stopped", "stopped")]
         first = next(iter(self.colours.values()), (37, 99, 184))
         second = list(self.colours.values())[1] if len(self.colours) > 1 else first
@@ -200,6 +210,10 @@ class LiveView:
             elif kind == "unknown":
                 pygame.draw.rect(screen, UNKNOWN_SOFT, box)
                 pygame.draw.rect(screen, UNKNOWN_EDGE, box, k)
+            elif kind == "heading":
+                tint = pygame.Surface(box[2:], pygame.SRCALPHA)
+                tint.fill(UNKNOWN_EDGE + (70,))
+                screen.blit(tint, box[:2])
             elif kind == "real":
                 pygame.draw.circle(screen, REAL_ROBOT, (gx0 + 8 * k, y + 8 * k), 8 * k)
             elif kind == "virtual":

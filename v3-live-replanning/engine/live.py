@@ -26,6 +26,20 @@ Differences from the synchronous `Engine` (M2a):
   - `service()`: call it between ticks to process map changes, submit planner
     jobs and use their results straight away instead of on the next tick. Calls
     that change anything are recorded, so replays stay exact.
+- Moving obstacles with a forecast (M5b, optional: `set_obstacles(cells, moving, forecast)`).
+  Without a forecast, a moving obstacle's cells are blocked for as long as it is in
+  them, and the plan changes as it walks. With one, its cells are only taken for a
+  while: the planner gets (cell, step) pairs each robot must stay out of, worked out
+  from that robot's own speed, and the plan stays valid while the obstacle moves as
+  expected. Three rules make this work without a shared clock:
+  - Planned waits are normally dropped (only order matters). A robot keeps one only
+    if running on now would meet the forecast.
+  - Right of way: a robot doesn't start a move into a cell the obstacle is expected
+    to take before the move would be over.
+  - The shield doesn't use the forecast: no move starts into a cell the obstacle is
+    seen in now, whatever was predicted.
+  If no plan fits the forecast, the obstacle's cells count as blocked for
+  `REACTIVE_TICKS` ticks, which is the behaviour without a forecast.
 - The planner is either a function (synchronous, as in M2a) or an object with
   `submit()` and `poll()`, such as `PlannerWorker` (a separate process). Only one
   job runs at a time; changes that arrive meanwhile are checked when its result
@@ -45,6 +59,11 @@ from .executor import at, build_dependencies, next_move
 from .validate import plan_problems
 
 
+REACTIVE_TICKS = 10                       # how long to ignore forecasts after no plan fitted one
+PATIENCE_TICKS = 20                       # a plan stands if giving way for this long in all is enough
+RIGHT_OF_WAY_MOVES = 1                    # a cell must stay free for this many of the robot's moves
+
+
 @dataclass
 class _Cut:
     k: Optional[int]                      # cut step in the current plan, or None: plan from where robots are
@@ -55,6 +74,7 @@ class _Cut:
     improving: bool = False
     old_cost: int = 0
     ks: Optional[Dict[str, int]] = None   # per-robot cut steps (cut="per-robot"); k is then their maximum
+    avoid: Optional[Dict[str, frozenset]] = None   # (cell, plan step) pairs from the forecast, per robot
 
 
 def _is_async(planner) -> bool:
@@ -90,6 +110,13 @@ class LiveEngine(Engine):
         self.moved_robots: List[Tuple[int, str, Cell]] = []          # (tick, robot, cell) of moves done
         self._between: Optional[Tuple[bool, str, str]] = None        # what service() did since the last tick
         self.waiting_ticks = 0                                       # robot-ticks spent waiting at a cut
+        self.passing: Set[Cell] = set()                              # cells moving obstacles with a forecast are in
+        self.forecast: Dict[Cell, List[Tuple[int, int]]] = {}       # cell -> [(from tick, until tick)]
+        self._obstacles = (set(), set(), {})                         # what set_obstacles was last given
+        self._forecasts_used = False
+        self._reactive_until = -1
+        self._waited: Dict[str, int] = {}                            # ticks of the current planned wait already done
+        self.yields = 0                                              # robot-ticks spent giving a forecast obstacle way
         self.record.update({"engine": "live", "speeds": dict(self.speeds), "horizon": horizon, "cut": cut,
                             "mode": "async" if _is_async(self.planner) else "sync"})
 
@@ -100,10 +127,46 @@ class LiveEngine(Engine):
         busy = set(self.pos.values()) | {m[2] for m in self.moving.values()}
         return super().add_walls([c for c in cells if tuple(c) not in busy])
 
-    def set_obstacles(self, cells: Sequence[Cell]) -> Set[Cell]:
-        """As in M2a, but a cell a robot is moving into is never blocked either."""
+    def set_obstacles(self, cells: Sequence[Cell], moving: Sequence[Cell] = (),
+                      forecast: Sequence[Tuple[Cell, int, int]] = ()) -> Set[Cell]:
+        """As in M2a, but a cell a robot is moving into is never blocked either.
+
+        `moving` are cells taken right now by obstacles that have a forecast, and
+        `forecast` lists (cell, from, until) in ticks from now. Those cells aren't
+        blocked for good; plans avoid them for that time only.
+        """
+        moving = {tuple(c) for c in moving if self._inside(c)}
+        windows: Dict[Cell, List[Tuple[int, int]]] = {}
+        for c, a, b in forecast:
+            if self._inside(c) and b > a:
+                windows.setdefault(tuple(c), []).append((self.tick_no + int(a), self.tick_no + int(b)))
+        self._forecasts_used = self._forecasts_used or bool(moving or windows)
+        if not self._forecasts_used:                                 # as in M2b, recorded only when it changes
+            busy = set(self.pos.values()) | {m[2] for m in self.moving.values()}
+            return super().set_obstacles([c for c in cells if tuple(c) not in busy])
+        new = ({tuple(c) for c in cells if self._inside(c)}, moving, windows)
+        if any(new) or any(self._obstacles):
+            self._event("forecast", cells=sorted(list(c) for c in cells), moving=sorted(list(c) for c in moving),
+                        forecast=sorted([list(c), int(a), int(b)] for c, a, b in forecast))
+        self._obstacles = new
+        self._use_obstacles()
+        return set(self.dynamic)
+
+    @property
+    def reactive(self) -> bool:
+        """True while forecasts are ignored because no plan fitted one."""
+        return self.tick_no < self._reactive_until
+
+    def _use_obstacles(self) -> None:
+        """Split the obstacles last given into blocked cells and forecast ones."""
+        cells, moving, windows = self._obstacles
+        if self.reactive:
+            cells, moving, windows = cells | moving, set(), {}
+        if windows or self.forecast:
+            self._dirty = True                                       # the plan's timing must be checked again
+        self.passing, self.forecast = set(moving), windows
         busy = set(self.pos.values()) | {m[2] for m in self.moving.values()}
-        return super().set_obstacles([c for c in cells if tuple(c) not in busy])
+        self._set_dynamic({c for c in cells if c not in busy})
 
     def move_robot(self, robot: str, cell: Cell) -> bool:
         """Pick a robot up and put it down somewhere else (in the simulator, by dragging it).
@@ -123,9 +186,10 @@ class LiveEngine(Engine):
 
     def _move_now(self, robot: str, cell: Cell) -> bool:
         busy = set(self.pos.values()) | {m[2] for m in self.moving.values()}
-        if cell in self.blocked or cell in busy:
+        if cell in self.blocked or cell in self.passing or cell in busy:
             return False
         self.pos[robot] = cell
+        self._waited.pop(robot, None)
         self.plan_paths = None
         self.deps = {}
         self.limit = None
@@ -199,7 +263,15 @@ class LiveEngine(Engine):
             self._dirty = False
             acted = True
             if self.plan_paths is not None and not self._plan_still_valid(goals):
-                self._invalidate()
+                if self._pending is not None and self._cut_still_usable(goals):
+                    # Let the job finish; its plan is checked against the latest map when it
+                    # arrives. Starting over on every change would mean that no plan ever
+                    # lands while changes keep coming faster than the planner answers.
+                    self._cut.improving = False
+                    self._try_improve = False
+                    self._replan = True
+                else:
+                    self._invalidate()
             elif self.plan_paths is not None and self._cut is None:
                 status = "kept"
 
@@ -252,7 +324,95 @@ class LiveEngine(Engine):
                 return False
             if any(c in self.blocked for c in p[start + 1:]):
                 return False
-        return True
+        return not any(self._meets(r, False, patience=PATIENCE_TICKS) and self._meets(r, True, patience=PATIENCE_TICKS)
+                       for r in self.plan_paths)
+
+    # --- timing against the forecast ------------------------------------------------------
+
+    def _taken(self, cell: Cell, a: float, b: float) -> bool:
+        """Is `cell` forecast to be taken at some time between ticks a and b?"""
+        return any(a < until and since < b for since, until in self.forecast.get(cell, ()))
+
+    def _way_clear(self, r: str, to: Cell, t: int) -> bool:
+        """Right of way: may robot r start into `to` at tick t, by the forecast?
+        It must be free until the robot could be out of it again."""
+        return not self._taken(to, t, t + RIGHT_OF_WAY_MOVES * self.speeds[r])
+
+    def _meets(self, r: str, waits: bool, upto: Optional[int] = None, patience: int = 0) -> bool:
+        """Would robot r, carrying on from now, be in a cell while an obstacle is forecast there?
+
+        `waits`: with the plan's waits, or without them (as the executor drops them).
+        `upto`: only look at moves before this plan step. The cell the robot is in, and
+        the one it is moving into, don't count: nothing can be done about those.
+        `patience`: allow up to this many ticks in all of giving way before moves, as the
+        executor does. A plan that needs only that is still a good plan.
+        """
+        if not self.forecast:
+            return False
+        end = max(until for w in self.forecast.values() for _, until in w)
+        p, s = self.plan_paths[r], self.speeds[r]
+        t, k = self.tick_no, self.progress[r]
+        if r in self.moving:
+            k, t = self.moving[r][0] + 1, t + self.moving[r][1]
+        elif waits:
+            t -= self._waited.get(r, 0)
+        cell, since = None, t                                        # the first cell is exempt
+        last = len(p) - 1 if upto is None else min(upto, len(p) - 1)
+        for i in range(k, last):
+            if p[i + 1] == p[i]:
+                t += s if waits else 0
+                continue
+            t = max(t, self.tick_no)
+            while patience > 0 and not self._way_clear(r, p[i + 1], t):
+                t, patience = t + 1, patience - 1
+            if cell is not None and self._taken(cell, since, t + s):
+                return True
+            if t > end:
+                return False
+            cell, since = p[i + 1], t
+            t += s
+        return cell is not None and self._taken(cell, since, float("inf") if upto is None else t)
+
+    def _avoid(self, config: Dict[str, Cell], k_cut: Optional[int], steps: Optional[int] = None) -> Dict[str, frozenset]:
+        """The forecast as (cell, step) pairs per robot, for a plan starting at the cut.
+
+        Robot r is at the cut `offset` ticks from now and takes `speeds[r]` ticks per
+        step. In step t's cell it stays from the start of the move in (step t-1) to the
+        end of the move out (step t+1). Its own start cell is left out: a robot can't
+        be told not to be where it is.
+
+        The cut is at step `k_cut` of the current plan or, with per-robot cuts, `steps`
+        steps from now; neither: it is here and now.
+        """
+        if not self.forecast:
+            return {}
+        out = {}
+        for r, start in config.items():
+            s, offset = self.speeds[r], 0
+            if r in self.moving:
+                offset = self.moving[r][1] - s                       # the move under way is step one
+            if k_cut is not None:
+                offset += (k_cut - self._committed(r) + (r in self.moving)) * s
+            elif steps is not None:
+                offset += steps * s
+            t0 = self.tick_no + offset
+            pairs = set()
+            for cell, windows in self.forecast.items():
+                if cell == start:
+                    continue
+                for since, until in windows:
+                    lo = max(1, (since - t0) // s)                   # (t+1)·s > since-t0  and  (t-1)·s < until-t0
+                    hi = -(-(until - t0) // s)
+                    pairs.update((cell, t) for t in range(lo, hi + 1)
+                                 if (t + 1) * s > since - t0 and (t - 1) * s < until - t0)
+            if pairs:
+                out[r] = frozenset(pairs)
+        return out
+
+    def _cut_still_usable(self, goals) -> bool:
+        """Could a plan from the cut being planned still be joined on? (Its map may be out of date.)"""
+        cut = self._cut
+        return cut is not None and cut.goals == goals and (cut.k is None or self._cut_prefix_free(cut))
 
     def _invalidate(self) -> None:
         """The current plan can't be finished: a cut must be made (or redone)."""
@@ -272,19 +432,21 @@ class LiveEngine(Engine):
                 self.limit = {r: self.progress[r] for r in self.pos}
                 return None
             self._drain = False
-            return _Cut(None, dict(self.pos), **snapshot)
+            return _Cut(None, dict(self.pos), avoid=self._avoid(self.pos, None), **snapshot)
         if self.cut_mode == "per-robot":
             return self._robot_cut(goals, improving, snapshot)
         k_min = max(self._committed(r) for r in self.pos)
         for k in sorted({k_min + self.horizon, k_min}, reverse=True):
             if self._prefix_free(k):
+                if k > k_min and any(self._meets(r, True, k) for r in self.pos):
+                    continue                                       # don't commit to walking into the obstacle's way
                 config = {r: at(p, k) for r, p in self.plan_paths.items()}
                 old = self._cost_from(k) if improving else 0
                 if improving and old - self._lower_bound_from(config, goals) < self.stability_gain:
                     self._try_improve = False
                     return None
                 self.limit = {r: k for r in self.pos}
-                return _Cut(k, config, improving=improving, old_cost=old, **snapshot)
+                return _Cut(k, config, improving=improving, old_cost=old, avoid=self._avoid(config, k), **snapshot)
         self._drain = True                                         # a committed move would hit a wall
         self.limit = {r: self.progress[r] for r in self.pos}
         return None if self.moving else self._make_cut(goals)
@@ -300,11 +462,13 @@ class LiveEngine(Engine):
             return None if self.moving else self._make_cut(goals)
         ks = {}
         for r, p in paths.items():
-            k = lo[r]
-            for t in range(lo[r] + 1, lo[r] + self.horizon + 1):
-                if at(p, t) in self.blocked:
+            k, moves = lo[r], 0
+            for t in range(lo[r] + 1, len(p)):                     # the horizon counts moves: waits take no
+                if p[t] == p[t - 1]:                               # committing, and would use it up for nothing
+                    continue
+                if moves == self.horizon or p[t] in self.blocked or self._meets(r, True, t):
                     break
-                k = t
+                k, moves = t, moves + 1
             ks[r] = k
         changed = True
         while changed:                                             # shrink only: ends at lo at worst
@@ -326,7 +490,41 @@ class LiveEngine(Engine):
             self._try_improve = False
             return None
         self.limit = dict(ks)
-        return _Cut(max(ks.values()), config, improving=improving, old_cost=old, ks=ks, **snapshot)
+        return _Cut(max(ks.values()), config, improving=improving, old_cost=old, ks=ks,
+                    avoid=self._avoid(config, None, self._retimed(ks)[1]), **snapshot)
+
+    def _retimed(self, ks: Dict[str, int]) -> Tuple[Dict[str, List[Cell]], int]:
+        """The moves still to do before each robot's own cut, packed into as few steps as
+        their order allows. Returns (path per robot from where it is, number of steps).
+
+        Robots can be at very different steps of the plan. Joining the new plan on at
+        the largest of them would give the others long waits, and more with every replan.
+        """
+        paths = self.plan_paths
+        left = {r: [s for s in range(self.progress[r], ks[r]) if at(paths[r], s + 1) != at(paths[r], s)] for r in paths}
+        when: Dict[Tuple[str, int], int] = {}
+        todo = sorted((s, r) for r, steps in left.items() for s in steps)
+        while todo:
+            later = []
+            for s, r in todo:
+                before = [(r, q) for q in left[r] if q < s][-1:]
+                need = [(j, q) for j, n in self.deps.get((r, s), {}).items() for q in left[j] if q < n]
+                if any(m not in when for m in before + need):
+                    later.append((s, r))
+                    continue
+                # after its own previous move, and no earlier than the robots that must leave first
+                when[(r, s)] = max([0] + [when[m] + 1 for m in before] + [when[m] for m in need])
+            if len(later) == len(todo):
+                raise RuntimeError("committed moves wait on each other")   # the cut rules this out
+            todo = later
+        length = max((t + 1 for t in when.values()), default=0)
+        out = {}
+        for r, steps in left.items():
+            path = [self.pos[r]]
+            for q in steps:
+                path += [path[-1]] * (when[(r, q)] + 1 - len(path)) + [at(paths[r], q + 1)]
+            out[r] = path + [path[-1]] * (length + 1 - len(path))
+        return out, length
 
     def _cut_prefix_free(self, cut: _Cut) -> bool:
         if cut.ks is None:
@@ -369,13 +567,15 @@ class LiveEngine(Engine):
 
     def _submit(self, cut: _Cut) -> Optional[PlanResult]:
         grid = Grid(self.rows, self.cols, set(cut.blocked))
-        agents = [Agent(r, cut.config[r], cut.goals[r]) for r in sorted(cut.config)]
+        avoid = cut.avoid or {}
+        agents = [Agent(r, cut.config[r], cut.goals[r], avoid.get(r, frozenset())) for r in sorted(cut.config)]
         self._job_id += 1
         if _is_async(self.planner):
             self.planner.submit(self._job_id, grid, agents)
             self._pending = (self._job_id, cut)
             return None
-        key = (cut.map_version, tuple(sorted(cut.goals.items())), tuple(sorted(cut.config.items())))
+        key = (cut.map_version, tuple(sorted(cut.goals.items())), tuple(sorted(cut.config.items())),
+               tuple(sorted(avoid.items())))
         lacam = self._lacam if self._lacam_key == key else None
         r, self._lacam = self.planner(grid, agents, lacam)
         self._lacam_key = key if self._lacam is not None else None
@@ -408,6 +608,13 @@ class LiveEngine(Engine):
         if cut is None:                                            # superseded while planning
             return False, "planning", ""
         if r.status != "solved":
+            if cut.avoid:                                          # no plan fits the forecast: treat the obstacle
+                self._reactive_until = self.tick_no + REACTIVE_TICKS   # as blocked cells for a while
+                self._use_obstacles()
+                self._cut, self.limit = None, None
+                if self.plan_paths is not None:
+                    self._invalidate()
+                return False, "planning", "no plan fits the forecast: planning around where the obstacle is now"
             if cut.improving:
                 self._cut, self.limit, self._try_improve = None, None, r.status == "timeout"
                 return False, "kept", ""
@@ -436,17 +643,22 @@ class LiveEngine(Engine):
         if cut.k is None:
             self.plan_paths = {k: list(v) for k, v in r.paths.items()}
             self.progress = {k: 0 for k in self.pos}
+        elif cut.ks is not None:
+            todo, _ = self._retimed(cut.ks)
+            self.plan_paths = {rid: todo[rid] + list(new[1:]) for rid, new in r.paths.items()}
+            self.progress = {rid: 0 for rid in self.pos}
+            self.moving = {rid: (0, left, to) for rid, (_, left, to) in self.moving.items()}
         else:
             joined = {}
             for rid, new in r.paths.items():
                 old = self.plan_paths[rid]
-                kr = cut.k if cut.ks is None else cut.ks[rid]       # per-robot: wait at own cut until step k
-                joined[rid] = [at(old, t) for t in range(kr + 1)] + [at(old, kr)] * (cut.k - kr) + list(new[1:])
+                joined[rid] = [at(old, t) for t in range(cut.k + 1)] + list(new[1:])
             low = min(self.progress.values())                       # drop steps every robot has done
             self.plan_paths = {rid: p[low:] for rid, p in joined.items()}
             self.progress = {rid: n - low for rid, n in self.progress.items()}
             self.moving = {rid: (k - low, left, to) for rid, (k, left, to) in self.moving.items()}
         self.deps = build_dependencies(self.plan_paths)
+        self._waited = {}
         self.last_result = r
         self.plan_by = r.planner
         self.plan_version += 1
@@ -493,21 +705,33 @@ class LiveEngine(Engine):
             if stalled:
                 held.append(r)
                 continue
+            to = p[k + 1]
+            if self.forecast:
+                planned = (k - self.progress[r]) * self.speeds[r]
+                if self._waited.get(r, 0) < planned and self._meets(r, False):
+                    self._waited[r] = self._waited.get(r, 0) + 1    # a planned wait that still has a reason
+                    waiting.append(r)
+                    self.yields += 1
+                    continue
+                if not self._way_clear(r, to, self.tick_no):
+                    waiting.append(r)                               # right of way
+                    self.yields += 1
+                    continue
             if any(self.progress[j] < n for j, n in self.deps.get((r, k), {}).items()):
                 waiting.append(r)
                 continue
-            to = p[k + 1]
             # Per-move shield, independent of the plan: next cell adjacent, free, unoccupied.
             if (abs(to[0] - self.pos[r][0]) + abs(to[1] - self.pos[r][1]) != 1 or to in self.blocked
-                    or not self._inside(to) or cells.get(to, r) != r):
+                    or to in self.passing or not self._inside(to) or cells.get(to, r) != r):
                 held.append(r)
                 continue
             self.moving[r] = (k, self.speeds[r], to)
+            self._waited.pop(r, None)
             cells[to] = r
             started.append(r)
 
         if started or arrived_now or self.moving or self.limit is not None or self._pending or self.stall \
-                or self.plan_paths is None or self.arrived:
+                or self.plan_paths is None or self.arrived or self.forecast:
             self._still = 0
         else:
             self._still += 1

@@ -58,7 +58,7 @@ Each speed-up can be switched off (`solve(..., prioritize=False, targets=False, 
 
 - **A pygame window** in v2's floor-plan look, with a legend, a status bar (state, planner, plan version, last replan time, conflicts resolved, step) and a side panel listing each robot's status and recent events.
 - **Edit the map while robots move.** Left-drag draws walls, right-drag erases them, and dragging a robot or a goal moves it. A robot that is mid-move is put down when it finishes that move.
-- **A scripted person** (press `P`) walks back and forth across the floor. Robots treat the cells the person is in or stepping into as blocked, and replan as they change. The person walks around parked robots and waits for moving ones. This is the stand-in for camera-tracked people until M5b.
+- **A scripted person** (press `P`) walks back and forth across the floor. Robots never enter the cells the person is in or stepping into, and plan around where the person is heading (M5b below; `F` switches back to only where they are now). The person walks around parked robots and waits for moving ones. It stands in for camera-tracked people.
 - **Smooth motion.** The engine ticks 10 times a second and robots are drawn between cells. The planner runs in its own process, so the window keeps drawing while it plans.
 - **Frame times** with the planner busy: 3.3 ms median, 4.5 ms p95 and 17 ms worst over the test run (one frame over 16.7 ms). With the planner in the same process, the worst frame was 237 ms, which is why the window uses the worker. After start-up the main loop freezes long-lived memory (`gc.freeze()`), so a full garbage collection doesn't stall a frame.
 - **Tests** ([tests/test_sim.py](tests/test_sim.py)) drive the app headless: drawing, erasing, dragging robots and goals, the person, pause, restart, and the frame-time check above. After every step, no robot is on a wall or the person's cells, no two robots share a cell, and robots only move to a neighbouring cell or where the user put them.
@@ -159,9 +159,45 @@ The live window turns all four on. Results on the scripted 190-frame session, co
 
 **Still to do for M5,** with a camera: run the checks above on the real table and measure the real latency end to end. The scripts are ready: [scripts/calibrate.py](scripts/calibrate.py) for the rig, [scripts/measure_latency.py](scripts/measure_latency.py) for the camera, and [scripts/record_session.py](scripts/record_session.py) for the first real regression clips.
 
+**M5b is done in the simulator, and works but is not yet a clear win on the camera path:** moving obstacles ([world/tracks.py](world/tracks.py), [engine/live.py](engine/live.py)). Until now a person was just cells that turn blocked and free again, so plans changed with nearly every step they took. Now robots plan around where the person is heading. `F` switches it in both windows.
+
+- **Tracking.** The tracker gets only occupied cells, as a camera would give, never the person's script. A Kalman filter with constant velocity follows each object. Something counts as moving once it has travelled a full cell, and stops counting 0.7 s after it stands still. Everything else stays an ordinary obstacle.
+- **Forecast.** The object's shape is moved along its velocity for 1.5 s, widening a little with uncertainty, and stopping at walls and the table's edge. One second ahead, it covered 81–92 % of the cells the scripted person really took on an open floor, and 37–81 % with walls to walk around, where nobody can tell which way they'll turn (lowest for a fast person).
+- **Planning.** Each robot gets a list of (cell, step) pairs to stay out of, worked out from its own speed. CBS and LaCAM both respect them.
+- **Giving way.** The executor normally drops waits from a plan, because only the order of moves matters. It keeps one while leaving early would meet the forecast. A robot also doesn't start into a cell the person is expected to take before the move would be over. A plan stands if giving way for up to 2 s in all is enough.
+- **Safety doesn't depend on the forecast.** The shield checks where the person is *seen now*, whatever was predicted. The random-sequence tests also feed in forecasts that are plain wrong, and check that no robot ever starts a move into the obstacle. If no plan fits a forecast, its cells count as blocked for a second, as before.
+- **From the camera,** a moving hand is a mix of UNKNOWN (its edges, where the image changes) and BLOCKED (its middle, where it doesn't), and cells flicker between the two. The map sync now treats it as one moving thing, while a box that has stood for a second stays a wall even when a hand passes over it. The tracker measured 1.1, 2.3 and 4.0 cells/s for hands moving at 1, 2 and 4.
+
+*In the simulator* (100 layouts, 8 robots with one goal each, plans arriving 0.1 s after they are asked for; [scripts/measure_crossings.py](scripts/measure_crossings.py)), off → on, per run:
+
+| Person's pace | Replans | Ticks the person waited for a robot | Robots standing still (robot-ticks) | Until all arrive |
+|---|---|---|---|---|
+| fast (0.3 s per cell) | 5.05 → 2.38 | 1.07 → 0.25 | 27.6 → 32.0 | 83.1 → 79.5 |
+| walking (0.5 s) | 3.12 → 1.27 | 0.40 → 0.07 | 27.8 → 32.8 | 80.4 → 79.6 |
+| slow (0.9 s) | 1.49 → 1.72 | 0.21 → 0.14 | 27.0 → 31.6 | 78.2 → 79.0 |
+
+- Fewer than half the replans at a normal or fast pace, and robots are in the person's way far less. Robots pause about 15–20 % more, because they wait instead of rerouting, but finish no later. For a slow walker it isn't worth much.
+- The shield never had to stop a robot in either mode, and no moving robot came closer than one cell, centre to centre. `--margin 1` keeps robots a cell further away.
+
+*On the virtual table* (a hand sweeping to and fro, 14 s, 12 layouts; [scripts/measure_hand.py](scripts/measure_hand.py)), off → on:
+
+| Hand speed | Replans | Time under the hand (robot-frames) | Stopped (robot-ticks) |
+|---|---|---|---|
+| 1 cell/s | 26.3 → 35.8 | 68 → 42 | 47 → 51 |
+| 2 cells/s | 41.2 → 39.4 | 120 → 109 | 40 → 51 |
+| 4 cells/s | 55.2 → 44.6 | 173 → 161 | 42 → 55 |
+
+- Robots end up under the hand less, but stop more. The hand covers half the height of this small table, so there is often no good way round. That's a mixed result, so the live window starts with prediction **off** (`--predict` or `F` turns it on). Real footage should decide it.
+
+*Found while building this,* three bugs, fixed outright:
+
+- **Plans could be starved.** Every map change threw away the plan being computed. When changes came faster than plans, hardly any plan was ever used. A plan under way is now finished, and checked against the latest map when it arrives.
+- **The per-robot cut could leave robots behind.** Joining plans padded robots that were behind with waits, and the commit horizon counted those waits as steps. Under constant replanning, some robots committed only to waiting. The committed moves are now re-timed when plans are joined, and the horizon counts moves. With a fast person and a planner that takes 0.2 s, robots had been reaching 4 goals a minute; now they reach about 80. The table under *Switchable replanning* was measured before this.
+- **The scripted person** stopped for good after one crossing instead of walking back.
+
 **Switchable replanning.** Two engine features change how a reroute happens. Both can be chosen at start (`--cut`, `--no-eager`, `--horizon`) and switched while running (K and E, in the live window and the simulator):
 
-- **Commit cut** (`--cut per-robot|shared`). *Shared*, the M2b behaviour, picks one cut step for all robots. When a robot's committed steps cross the new obstacle, every robot first finishes its current move and stops. *Per-robot* (closer to Hönig et al. 2019) gives each robot its own cut. A robot commits up to `--horizon` steps of its route, stopping short of any newly blocked cell. Commits are then cut back until no committed move waits on one that isn't, which keeps the joined plan deadlock-free. Robots the change doesn't touch keep moving while the planner works.
+- **Commit cut** (`--cut per-robot|shared`). *Shared*, the M2b behaviour, picks one cut step for all robots. When a robot's committed steps cross the new obstacle, every robot first finishes its current move and stops. *Per-robot* (closer to Hönig et al. 2019) gives each robot its own cut. A robot commits up to `--horizon` moves of its route, stopping short of any newly blocked cell. Commits are then cut back until no committed move waits on one that isn't, which keeps the joined plan deadlock-free. Robots the change doesn't touch keep moving while the planner works.
 - **Eager planning** (`--no-eager` turns it off). The engine also plans between ticks: a map change is sent to the planner the frame it arrives, and a result is used the frame it lands, instead of waiting for the next 10 Hz tick each time. Robots still only move on ticks. These calls are recorded, so replays stay exact.
 
 Same setup as above, one minute per mode, 8–11 reroutes each (single runs, so the tails are rough):
@@ -200,7 +236,7 @@ The tests include two sets of 1,000 random event sequences (M2a and M2b), so the
 python scripts/simulator.py
 ```
 
-Opens the simulator. Options: `--robots 8`, `--rows`, `--cols`, `--seed`, `--person` (start with the person walking), `--budget-ms` (planning budget per replan) and `--in-process` (plan in the window's own process, to compare frame times).
+Opens the simulator. Options: `--robots 8`, `--rows`, `--cols`, `--seed`, `--person` (start with the person walking), `--no-predict` and `--margin` (see M5b), `--budget-ms` (planning budget per replan) and `--in-process` (plan in the window's own process, to compare frame times).
 
 | Input | Action |
 |---|---|

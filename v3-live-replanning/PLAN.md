@@ -187,6 +187,12 @@ Until this milestone, a moving obstacle is just cells that turn blocked, then fr
 - **Safety doesn't depend on the prediction:** the shield still uses what the camera sees now, plus a margin. The prediction only reduces holds and replans. People always have right of way: if a predicted path comes close, the robot holds rather than squeezing past.
 - **Tests:** simulator runs and recorded clips of a person crossing, measuring holds and replans per crossing and the minimum distance to the person.
 - **Done when:** with prediction on, a crossing causes fewer holds and replans than without it, and the minimum distance to the person never drops below the margin.
+- **Built.** Tracker with a constant-velocity Kalman filter on occupied cells, a 1.5 s forecast, per-robot `(cell, step)` constraints in CBS and LaCAM, and giving way in the executor. Switchable (F); the engine's default and the reference is without a forecast. SIPP wasn't needed.
+  - *Waits needed a rule of their own.* The executor drops planned waits, since only the order of moves matters. That is wrong for a person, who isn't part of the plan's order. A planned wait is now kept while leaving early would meet the forecast.
+  - *Simulator: done-when met* at normal and fast pace: 1.27 replans per run against 3.12, and 2.38 against 5.05. No shield holds in either mode, never closer than one cell. A slow walker gives slightly more replans (1.72 against 1.49), and robots pause 15–20 % more in all cases.
+  - *Camera path: not met yet.* A hand on the virtual table is tracked well, and robots spend 7–39 % less time under it, but replans go either way with speed and robots stop more. Off by default in the live window until real footage says otherwise.
+- *Found in M5b:* plans under way were thrown away on every map change, which starved the planner when changes came faster than plans; and the per-robot cut could commit robots to nothing but waits under constant replanning. Both fixed.
+- **Open:** recorded clips of a real person or hand; people who don't give way to robots (the scripted person does).
 
 ### M6 · Real robots
 - Small robots carrying markers. The M2b executor is reused unchanged.

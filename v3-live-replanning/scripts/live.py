@@ -14,6 +14,7 @@ Keys
   G            new goals for every robot
   K            switch the commit cut: per-robot or shared
   E            switch eager planning on or off
+  F            switch prediction (forecast moving things) on or off
   Esc          quit
   Drag a goal ring on the map to move it.
   7 8 9 0      perception options: local lighting, robot shadows, new edges, marker retry
@@ -50,7 +51,9 @@ def main(argv=None):
     ap.add_argument("--cut", choices=["per-robot", "shared"], default="per-robot",
                     help="commit cut for replans (K switches it while running)")
     ap.add_argument("--no-eager", action="store_true", help="plan on ticks only (E switches it while running)")
-    ap.add_argument("--horizon", type=int, default=2, help="steps each robot commits to while the planner works")
+    ap.add_argument("--horizon", type=int, default=2, help="moves each robot commits to while the planner works")
+    ap.add_argument("--predict", action="store_true",
+                    help="plan around where moving things are heading (F switches it while running)")
     ap.add_argument("--realism", default="off", choices=["off", "indoor", "phone", "harsh"],
                     help="virtual table: how real the rendered camera looks (1-6 switch effects)")
     ap.add_argument("--perception", default="all", choices=["all", "reference"],
@@ -83,7 +86,7 @@ def main(argv=None):
     worker = PlannerWorker(budget_s=args.budget_ms / 1000)
     worker.wait_ready()
     settings = LiveSettings(robots=args.robots, seed=args.seed, cut=args.cut, eager=not args.no_eager,
-                            horizon=args.horizon)
+                            horizon=args.horizon, predict=args.predict)
     if args.perception == "reference":
         from perception.pipeline import DetectParams
         settings.detect = DetectParams()
@@ -124,6 +127,8 @@ def main(argv=None):
                         app.set_cut("shared" if app.settings.cut == "per-robot" else "per-robot")
                     elif ev.key == pygame.K_e:
                         app.set_eager(not app.settings.eager)
+                    elif ev.key == pygame.K_f:
+                        app.set_predict(not app.settings.predict)
                     elif ev.key in perception_keys:
                         app.toggle_perception(perception_keys[ev.key])
                     elif args.virtual and ev.key in effect_keys:
@@ -174,7 +179,7 @@ def main(argv=None):
             ms = f"{snap.timings['total'] * 1000:.0f} ms" if snap is not None and "total" in snap.timings else "–"
             info = f"camera {app.camera_fps:.0f} fps, {app.frame_age() * 1000:.0f} ms old · perception {ms}{lat}"
             status += f" · {app.modes}"
-            helpers = "B reference · Space pause · G goals · K cut · E eager · 7–0 perception · drag a goal ring"
+            helpers = "B reference · Space pause · G goals · K cut · E eager · F predict · 7–0 perception · drag a goal ring"
             if args.virtual:
                 helpers += " · click/right-click: box · H hand · C cover · L light · 1–6 realism · O colour"
             opts = ", ".join(o.replace("robot_", "").replace("marker_", "") for o in app.perception_options()) or "none"

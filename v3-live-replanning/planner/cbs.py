@@ -42,6 +42,10 @@ class Agent:
     id: str
     start: Cell
     goal: Cell
+    # (cell, t) pairs this robot must stay out of: where a moving obstacle is forecast
+    # to be (M5b). Per robot, because robots of different speeds reach step t at
+    # different times.
+    avoid: FrozenSet[Tuple[Cell, int]] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -206,16 +210,19 @@ def solve(grid: Grid, agents: Sequence[Agent], time_limit_s: float, forbid_rotat
 
     root_paths: Dict[str, Path] = {}
     for a in agents:
-        r = space_time_astar(a.start, a.goal, dists[a.id], deadline=deadline)
+        r = space_time_astar(a.start, a.goal, dists[a.id], a.avoid, deadline=deadline)
         res.low_level_expansions += r.expansions
         if r.status == "timeout":
             return finish("timeout")
-        root_paths[a.id] = r.path  # precheck guarantees a path exists
+        if r.path is None:         # only possible with `avoid`: the precheck found a path without it
+            return finish("no_solution", f"{a.id} can't stay clear of the moving obstacles")
+        root_paths[a.id] = r.path
 
     order = 0
     root_conflicts = conflicts_of(root_paths)
     heap = [_Node(sum(arrival_time(p) for p in root_paths.values()),
-                  len(root_conflicts) if tiebreak else 0, order, root_paths, {}, root_conflicts)]
+                  len(root_conflicts) if tiebreak else 0, order, root_paths,
+                  {a.id: AgentConstraints(vertex=a.avoid) for a in agents if a.avoid}, root_conflicts)]
     res.nodes_generated = 1
 
     while heap:

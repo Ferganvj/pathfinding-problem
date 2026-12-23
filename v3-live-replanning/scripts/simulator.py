@@ -33,7 +33,10 @@ def main() -> None:
     ap.add_argument("--cut", choices=["per-robot", "shared"], default="per-robot",
                     help="commit cut for replans (K switches it while running)")
     ap.add_argument("--no-eager", action="store_true", help="plan on ticks only (E switches it while running)")
-    ap.add_argument("--horizon", type=int, default=2, help="steps each robot commits to while the planner works")
+    ap.add_argument("--horizon", type=int, default=2, help="moves each robot commits to while the planner works")
+    ap.add_argument("--no-predict", action="store_true",
+                    help="only plan around where the person is now (F switches it while running)")
+    ap.add_argument("--margin", type=int, default=0, help="cells around the person that robots don't enter")
     args = ap.parse_args()
 
     os.environ.setdefault("PYGAME_HIDE_SUPPORT_PROMPT", "1")
@@ -50,7 +53,8 @@ def main() -> None:
         walls = frozenset(load_floorplan(args.map, args.cols, args.rows))
     settings = Settings(rows=args.rows, cols=args.cols, robots=args.robots, seed=args.seed,
                         person=args.person, budget_s=args.budget_ms / 1000, walls=walls,
-                        cut=args.cut, eager=not args.no_eager, horizon=args.horizon)
+                        cut=args.cut, eager=not args.no_eager, horizon=args.horizon,
+                        predict=not args.no_predict, person_margin=args.margin)
     worker = None
     if args.in_process:
         planner = default_planner(settings.budget_s)
@@ -67,7 +71,7 @@ def main() -> None:
     gc.collect()
     gc.freeze()            # keep start-up objects out of later collections (long pauses, see PLAN.md)
     keys = {pygame.K_SPACE: "space", pygame.K_s: "s", pygame.K_p: "p", pygame.K_r: "r", pygame.K_n: "n",
-            pygame.K_k: "k", pygame.K_e: "e"}
+            pygame.K_k: "k", pygame.K_e: "e", pygame.K_f: "f"}
     try:
         running = True
         while running:

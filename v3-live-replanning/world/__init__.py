@@ -7,7 +7,7 @@ out what changed (see world/sync.py).
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Dict, List, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 
@@ -32,6 +32,9 @@ class Snapshot:
     lost_robots: List[int] = field(default_factory=list)   # seen before, hidden now
     healthy: bool = True                     # False: the table pose is lost; every cell is UNKNOWN
     note: str = ""                           # why the snapshot is unhealthy, or other news
+    # Cells where this very frame shows something (robots excluded), before any filtering
+    # over time. Too jumpy to act on; used to follow moving things (world/sync.py).
+    seen_now: Optional[np.ndarray] = None    # (rows, cols) bool
     timings: Dict[str, float] = field(default_factory=dict)  # seconds per pipeline stage
 
     @property

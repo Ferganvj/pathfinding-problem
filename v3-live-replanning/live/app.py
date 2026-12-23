@@ -48,7 +48,8 @@ class LiveSettings:
     reference_frames: int = 8
     cut: str = "per-robot"               # commit cut for replans: "per-robot" or "shared" (engine/live.py)
     eager: bool = True                   # plan between ticks too, not only on them (engine.service())
-    horizon: int = 2                     # steps each robot commits to while the planner works
+    horizon: int = 2                     # moves each robot commits to while the planner works
+    predict: bool = False                # plan around where moving things are heading (world/tracks.py)
     # perception options (perception/pipeline.py); the measured-best set is on, each can be switched
     detect: DetectParams = field(default_factory=lambda: DetectParams(
         lighting="local", robot_shadows=True, edges=True, marker_retry=True))
@@ -81,7 +82,7 @@ class LiveApp:
                                  planner=planner or deterministic_planner(2000),
                                  speeds={r: self.rng.randint(*st.speeds) for r in self.ids},
                                  cut=st.cut, horizon=st.horizon)
-        self.sync = MapSync(self.engine, stale_s=st.stale_s)
+        self.sync = MapSync(self.engine, stale_s=st.stale_s, predict=st.predict, tick_s=st.tick_s)
         self.snapshot: Optional[Snapshot] = None
         self.frame = None                                   # the frame the snapshot came from
         self.log: Deque[LogLine] = deque(maxlen=8)
@@ -169,7 +170,7 @@ class LiveApp:
         with self._new_lock:
             new, self._new = self._new, None
         if new is not None:
-            self._apply(*new)
+            self._apply(*new, now)
         if not self.paused:
             self._service(now)
             self._acc += dt
@@ -201,6 +202,10 @@ class LiveApp:
         self.settings.eager = on
         self._say(f"Eager planning {'on' if on else 'off'}")
 
+    def set_predict(self, on: bool) -> None:
+        self.settings.predict = self.sync.predict = on
+        self._say(f"Prediction {'on' if on else 'off'}")
+
     PERCEPTION_OPTIONS = ("lighting", "robot_shadows", "edges", "marker_retry")
 
     def toggle_perception(self, option: str) -> bool:
@@ -222,14 +227,15 @@ class LiveApp:
 
     @property
     def modes(self) -> str:
-        return f"{self.settings.cut} cut, horizon {self.engine.horizon}{', eager' if self.settings.eager else ''}"
+        return f"{self.settings.cut} cut, horizon {self.engine.horizon}{', eager' if self.settings.eager else ''}" \
+               f"{', predict' if self.settings.predict else ''}"
 
-    def _apply(self, frame, snap: Snapshot) -> None:
+    def _apply(self, frame, snap: Snapshot, now: float) -> None:
         was_healthy = self.snapshot.healthy if self.snapshot is not None else None
         self.frame, self.snapshot = frame, snap
         self._frame_times.append(frame.t)
-        walls_before, dynamic_before = set(self.engine.walls), set(self.engine.dynamic)
-        rep = self.sync.apply(snap)
+        walls_before, dynamic_before = set(self.engine.walls), self.engine.dynamic | self.engine.passing
+        rep = self.sync.apply(snap, now)
         if was_healthy is not None and was_healthy != snap.healthy:
             self._say("Camera OK again" if snap.healthy else f"Stop: {snap.note}")
         if rep.added or rep.removed:
@@ -239,7 +245,7 @@ class LiveApp:
             if rep.removed:
                 parts.append(f"{len(rep.removed)} freed")
             self._say("Camera: " + ", ".join(parts))
-        appeared = (self.engine.walls - walls_before) | (self.engine.dynamic - dynamic_before - walls_before)
+        appeared = (self.engine.walls - walls_before) | ((self.engine.dynamic | self.engine.passing) - dynamic_before - walls_before)
         if appeared and self._change_t is None:
             self._change_t = frame.t                     # something new is in the way: time the reroute
 
@@ -259,7 +265,7 @@ class LiveApp:
         """A new free goal for every robot."""
         eng = self.engine
         for r in self.ids:
-            taken = eng.blocked | {g for q, g in eng.goals.items() if q != r} | {p for q, p in eng.pos.items() if q != r}
+            taken = eng.blocked | eng.passing | {g for q, g in eng.goals.items() if q != r} | {p for q, p in eng.pos.items() if q != r}
             free = [(x, y) for y in range(eng.rows) for x in range(eng.cols) if (x, y) not in taken]
             if free:
                 eng.set_goal(r, self.rng.choice(free))
@@ -268,7 +274,7 @@ class LiveApp:
 
     def _new_goals(self, now: float) -> None:
         eng = self.engine
-        bad = eng.blocked | set(eng.goals.values())
+        bad = eng.blocked | eng.passing | set(eng.goals.values())
         for r in self.ids:
             idle = eng.pos[r] == eng.goals[r] and r not in eng.moving
             if not idle:
@@ -283,7 +289,7 @@ class LiveApp:
                 eng.set_goal(r, self.rng.choice(free))
                 self._arrived_at.pop(r, None)
                 self._change_t = None
-                bad = eng.blocked | set(eng.goals.values())
+                bad = eng.blocked | eng.passing | set(eng.goals.values())
 
     # --- what the window shows ------------------------------------------------------------
 

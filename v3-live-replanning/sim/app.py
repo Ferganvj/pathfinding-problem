@@ -7,7 +7,8 @@ runs the window. Tests drive it headless with synthetic events.
 
 Controls: left-drag draws walls, right-drag erases them, dragging a robot or a
 goal moves it, Space pauses, S steps once while paused, P starts or stops the
-person, R restarts, N makes a new layout.
+person, R restarts, N makes a new layout. K, E and F switch the commit cut, eager
+planning and prediction.
 """
 from __future__ import annotations
 
@@ -20,6 +21,8 @@ from engine import LiveEngine, deterministic_planner
 from engine.executor import next_move
 from planner import Grid, make_grid
 from planner.grid import free_regions
+
+from world.tracks import Tracker, grow, in_ticks
 
 from .person import ScriptedPerson
 
@@ -43,11 +46,13 @@ class Settings:
     tick_s: float = 0.1             # one engine tick; a move takes `speed` ticks
     speeds: Tuple[int, int] = (2, 4)
     budget_s: float = 0.1           # planner budget per job
-    horizon: int = 2                # cut steps each robot commits to while the planner works
+    horizon: int = 2                # moves each robot commits to while the planner works
     cut: str = "per-robot"          # "per-robot" or "shared" commit cut (engine/live.py); K switches it
     eager: bool = True              # plan between ticks too (engine.service()); E switches it
     person: bool = False
     person_step_ticks: int = 4
+    predict: bool = True            # plan around where the person is heading (world/tracks.py); F switches it
+    person_margin: int = 0          # cells around the person that robots don't enter
     walls: Optional[FrozenSet[Cell]] = None   # a fixed map (e.g. from a floor-plan image) instead of a random one
 
 
@@ -88,6 +93,8 @@ class SimApp:
         self.drag: Optional[Tuple[str, Optional[str]]] = None       # ("walls"|"erase"|"robot"|"goal", robot)
         self.hover: Optional[Cell] = None
         self.person: Optional[ScriptedPerson] = None
+        self.tracker = Tracker(st.rows, st.cols)
+        self.forecast: List[Tuple[Cell, int, int]] = []            # as last given to the engine, for drawing
         self.last_report = None
         self.rerouted: Set[str] = set()
         self._walls_added: List[Cell] = []
@@ -155,7 +162,7 @@ class SimApp:
         if self.person:
             busy = set(eng.pos.values()) | {m[2] for m in eng.moving.values()}
             self.person.tick(eng.walls, lambda c: c in busy, set(eng.pos.values()))
-            eng.set_obstacles(self.person.cells())
+            self._sense_person()
         before = {r: self.route_ahead(r) for r in self.ids}
         version = eng.plan_version
         moved = len(eng.moved_robots)
@@ -174,6 +181,29 @@ class SimApp:
             self.say("No plan", "robots wait: " + (rep.message or "")[:40])
         if eng.arrived and (not self.log or self.log[-1].text != "All robots arrived"):
             self.say("All robots arrived")
+
+    def _sense_person(self) -> None:
+        """Tell the engine where the person is and, with `predict`, where they are heading.
+
+        The tracker gets only the cells the person is in, as from a camera; it doesn't
+        know the script.
+        """
+        st, eng, cells = self.settings, self.engine, self.person.cells()
+        self.tracker.update(cells, eng.tick_no * st.tick_s)
+        self.forecast = []
+        if st.predict:
+            fc = self.tracker.forecast(eng.walls)
+            moving, self.forecast = in_ticks(fc, st.tick_s, st.person_margin)
+            eng.set_obstacles(grow(cells - fc.moving, st.person_margin) - eng.walls, moving - eng.walls, self.forecast)
+        else:
+            eng.set_obstacles(grow(cells, st.person_margin) - eng.walls)
+
+    def switch_predict(self) -> None:
+        st = self.settings
+        st.predict = not st.predict
+        self.say(f"Prediction {'on' if st.predict else 'off'}",
+                 "robots plan around where the person is heading" if st.predict
+                 else "robots only know where the person is now")
 
     def _note_plan(self, before, version) -> None:
         res = self.engine.last_result
@@ -274,10 +304,14 @@ class SimApp:
             self.switch_cut()
         elif name == "e":
             self.switch_eager()
+        elif name == "f":
+            self.switch_predict()
 
     def toggle_person(self) -> None:
         if self.person:
             self.person = None
+            self.forecast = []
+            self.tracker = Tracker(self.settings.rows, self.settings.cols)
             self.engine.set_obstacles([])
             self.say("Person left")
             return
@@ -290,7 +324,8 @@ class SimApp:
                            key=lambda c: (abs(c[0] - x) + abs(c[1] - y), c))
             ends[i] = cands[0]
         self.person = ScriptedPerson(st.rows, st.cols, tuple(ends), st.person_step_ticks)
-        self.say("Person walking", "robots treat their cell as blocked")
+        self.say("Person walking", "robots plan around where they're heading" if st.predict
+                 else "robots treat their cell as blocked")
 
     def _draw(self, cell: Cell) -> None:
         if self.person and cell in self.person.cells():
