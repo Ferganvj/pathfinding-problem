@@ -130,6 +130,10 @@ Measured against these, the M4 pipeline had four weak spots. Each now has a perc
 - **`edges`**: a cell with new edges (not in the reference photo) counts as occupied. That finds boxes close to the table's colour by their outline.
 - **`marker_retry`**: a marker (robot or corner) that was just lost is looked for again around where it was, enlarged 2× with a finer detector.
 
+![The same rendered frame under a drifting light: the M4 pipeline blocks 52 of 92 empty cells, the pipeline with the four options blocks 2](docs/v3-realism.png)
+
+*One frame of the scripted session, with the light drifting across the table. Left, the M4 pipeline reads the brighter side as obstacles: 52 of 92 empty cells blocked. Right, with the options on: 2, both next to the box. Rendered with [scripts/record_realism_still.py](scripts/record_realism_still.py).*
+
 The live window turns all four on. Results on the scripted 190-frame session, counted in cell-frames (one cell wrong in one frame), M4 pipeline → all four options:
 
 | Effect | Pale boxes missed | False blocks (cardboard) | Robot markers dropped | ms per frame |
