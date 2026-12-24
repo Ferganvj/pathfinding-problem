@@ -1,14 +1,14 @@
 {
-  "base_data": "c9674ffd8856e6776247a3fd618ac57609df0a96997594f0cc5ee620dfea73cf",
+  "base_data": "71caf88fb8f86dc722ab84231f6b241eb8118ca3b07ed9775e6a4a6b6e54e70f",
   "calibration": {
-    "block_above": 0.9909856915473938,
+    "block_above": 0.9915741086006165,
     "clear_below": 0.5,
     "risk": 0.02,
-    "sessions": 56,
-    "temperature": 0.9170040432046712,
-    "unknown_above": 0.9322239756584167
+    "sessions": 96,
+    "temperature": 0.8408964152537145,
+    "unknown_above": 0.9339627027511597
   },
-  "code": "3c1796f",
+  "code": "c959a64",
   "features": [
     "light",
     "light3",
@@ -44,7 +44,7 @@
     "epochs": 12,
     "members": 5
   },
-  "sha256": "5a2221cd29fffb5843ee3735d74ecdf7fa7fe7dc98a84786a1faf874394a5735",
+  "sha256": "cba1f5fb3d71e9381286426afe77f85755af7785aee23a09f2f7a4ca81d7ee66",
   "tiles": 700000,
-  "trained": "2026-12-24 00:46"
+  "trained": "2026-12-24 01:36"
 }

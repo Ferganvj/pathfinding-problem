@@ -93,6 +93,7 @@ class Perception:
         self._last_px: Dict[int, np.ndarray] = {}           # last image position of each robot marker
         self.shadow_offset: Optional[np.ndarray] = None     # estimated robot-shadow offset (mm), or None
         self._shadow_votes = 0
+        self._shapes = None                                 # see _shadow_shapes
         self.retried = 0                                    # markers found by marker_retry
         self._ref_grad: Optional[np.ndarray] = None
         self.filter = CellFilter(spec.rows, spec.cols, filt)
@@ -255,36 +256,57 @@ class Perception:
         return np.clip(field, 0.5, 1.6)
 
     def _estimate_shadow(self, lab: np.ndarray, rmask: np.ndarray, centres) -> None:
-        """Where robot shadows fall: the direction around robots where the table got
-        darker without changing colour, and how far that reaches. Averaged over robots
-        and frames; one robot's neighbouring box can't swing it on its own."""
-        s, p, ref = self.spec, self.p, self.reference
-        k = p.px_per_mm
-        ratio = lab[..., 0] / np.maximum(ref[..., 0], 1.0)
-        chroma = np.hypot(lab[..., 1] - ref[..., 1], lab[..., 2] - ref[..., 2])
-        shade = ((ratio < 0.9) & (ratio > 0.3) & (chroma < 10) & ~rmask).astype(np.float32)
-        R = s.robot_radius_mm + p.robot_margin_mm
-        ang = np.radians(np.arange(0, 360, 10))
-        rad = np.arange(R + 2, R + 90, 3.0)
-        votes = []
-        for (x, y) in centres:
-            mx = ((x + np.outer(np.cos(ang), rad)) * k).astype(np.float32)
-            my = ((y + np.outer(np.sin(ang), rad)) * k).astype(np.float32)
-            prof = cv2.remap(shade, mx, my, cv2.INTER_NEAREST, borderMode=cv2.BORDER_CONSTANT, borderValue=0)
-            near = prof[:, :4].mean(1)
-            near = (np.roll(near, 1) + near + np.roll(near, -1)) / 3
-            best = int(np.argmax(near))
-            if near[best] < 0.6 or np.median(near) > 0.3:
-                continue                                    # no clear shadow on one side of this robot
-            sector = prof[[(best - 1) % len(ang), best, (best + 1) % len(ang)]].mean(0)
-            run = int(np.argmax(sector < 0.5)) if (sector < 0.5).any() else len(rad)
-            reach = rad[max(run - 1, 0)] - s.robot_radius_mm   # far edge of the shadow beyond the robot
-            votes.append(reach * np.array([np.cos(ang[best]), np.sin(ang[best])]))
-        if not votes:
-            return
-        v = np.median(np.array(votes), 0)
+        """Where robot shadows fall, as one offset for all robots (the light is far away).
+
+        Every robot has the same size and height, so for a given light the shape of its
+        shadow is known: its base swept along the offset. Of a fan of offsets, take the
+        one whose shape best matches the pixels around all robots that got darker without
+        changing colour. Averaged over frames, so a neighbouring box can't swing it."""
+        p, ref = self.p, self.reference
+        shade = (lab[..., 0] < 0.92 * ref[..., 0]) & (lab[..., 0] > 0.3 * ref[..., 0]) \
+            & (np.hypot(lab[..., 1] - ref[..., 1], lab[..., 2] - ref[..., 2]) < 10)
+        offsets, shapes = self._shadow_shapes()
+        step, half = self.SHADOW_STEP_MM, self.SHADOW_HALF_MM
+        g = np.arange(-half + step / 2, half, step)
+        gx, gy = np.meshgrid(g, g)
+        h, w = shade.shape
+        # +1 for a shaded pixel, -1 for a lit one, 0 where a robot is or the table ends
+        value = np.where(rmask, 0.0, np.where(shade, 1.0, -1.0)).astype(np.float32)
+        total, size = np.zeros(len(offsets), np.float32), np.zeros(len(offsets), np.float32)
+        for x, y in centres:
+            px, py = ((x + gx) * p.px_per_mm).astype(int), ((y + gy) * p.px_per_mm).astype(int)
+            inside = (px >= 0) & (py >= 0) & (px < w) & (py < h)
+            v = np.where(inside, value[np.clip(py, 0, h - 1), np.clip(px, 0, w - 1)], 0.0).ravel().astype(np.float32)
+            total += shapes @ v
+            size += shapes @ (v != 0).astype(np.float32)
+        best = int(np.argmax(total))
+        if size[best] < 10 or total[best] < 0.4 * size[best]:
+            return                                          # no clear shadow
+        v = offsets[best]
         self.shadow_offset = v if self.shadow_offset is None else 0.8 * self.shadow_offset + 0.2 * v
         self._shadow_votes += 1
+
+    SHADOW_STEP_MM, SHADOW_HALF_MM = 4.0, 140.0
+
+    def _shadow_shapes(self):
+        """(offsets in mm, for each the shadow shape around a robot as a flat 0/1 grid). Computed once."""
+        if self._shapes is None:
+            step, half = self.SHADOW_STEP_MM, self.SHADOW_HALF_MM
+            n = int(round(2 * half / step))
+            r = self.spec.robot_radius_mm
+            ang = np.linspace(0, 2 * np.pi, 20, endpoint=False)
+            circle = np.stack([np.cos(ang), np.sin(ang)], 1) * r
+            offsets, shapes = [], []
+            for a in np.radians(np.arange(0, 360, 7.5)):
+                for d in np.arange(10, 2.2 * self.spec.robot_height_mm + 1, 5):
+                    off = d * np.array([np.cos(a), np.sin(a)])
+                    m = np.zeros((n, n), np.uint8)
+                    q = cv2.convexHull(np.round((np.concatenate([circle, circle + off]) + half) / step - 0.5).astype(np.int32))
+                    cv2.fillConvexPoly(m, q, 1)
+                    offsets.append(off)
+                    shapes.append(m.ravel())
+            self._shapes = np.array(offsets), np.array(shapes, np.float32)
+        return self._shapes
 
     def _new_edges(self, td_gray: np.ndarray, gain) -> np.ndarray:
         """Pixels on strong edges that the empty table doesn't have."""

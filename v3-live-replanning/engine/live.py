@@ -40,6 +40,9 @@ Differences from the synchronous `Engine` (M2a):
     seen in now, whatever was predicted.
   If no plan fits the forecast, the obstacle's cells count as blocked for
   `REACTIVE_TICKS` ticks, which is the behaviour without a forecast.
+- Real robots (M6): moves of robots in `external` don't end by the clock but when
+  `finish_move()` says so. Until then the robot keeps both cells. `cancel_move()` is for
+  a robot that went back to the cell it came from.
 - The planner is either a function (synchronous, as in M2a) or an object with
   `submit()` and `poll()`, such as `PlannerWorker` (a separate process). Only one
   job runs at a time; changes that arrive meanwhile are checked when its result
@@ -109,6 +112,8 @@ class LiveEngine(Engine):
         self._deferred: Dict[str, Cell] = {}                         # robot moves waiting for a step to finish
         self.moved_robots: List[Tuple[int, str, Cell]] = []          # (tick, robot, cell) of moves done
         self._between: Optional[Tuple[bool, str, str]] = None        # what service() did since the last tick
+        self.external: Set[str] = set()                              # robots whose moves end by finish_move()
+        self._landed: Set[str] = set()
         self.waiting_ticks = 0                                       # robot-ticks spent waiting at a cut
         self.passing: Set[Cell] = set()                              # cells moving obstacles with a forecast are in
         self.forecast: Dict[Cell, List[Tuple[int, int]]] = {}       # cell -> [(from tick, until tick)]
@@ -184,9 +189,11 @@ class LiveEngine(Engine):
             return True
         return self._move_now(robot, cell)
 
-    def _move_now(self, robot: str, cell: Cell) -> bool:
+    def _move_now(self, robot: str, cell: Cell, back: bool = False) -> bool:
         busy = set(self.pos.values()) | {m[2] for m in self.moving.values()}
-        if cell in self.blocked or cell in self.passing or cell in busy:
+        if back:
+            pass
+        elif cell in self.blocked or cell in self.passing or cell in busy:
             return False
         self.pos[robot] = cell
         self._waited.pop(robot, None)
@@ -199,7 +206,30 @@ class LiveEngine(Engine):
         self._failed_key = None
         self._drain = bool(self.moving)
         self._dirty = True
-        self.moved_robots.append((self.tick_no, robot, cell))
+        if not back:
+            self.moved_robots.append((self.tick_no, robot, cell))
+        return True
+
+    def finish_move(self, robot: str) -> bool:
+        """A real robot has reached the cell it was moving into. Takes effect on the next tick."""
+        if robot not in self.moving:
+            return False
+        self._event("finish_move", robot=robot)
+        self._landed.add(robot)
+        return True
+
+    def cancel_move(self, robot: str) -> bool:
+        """A real robot is back in the cell its move started from.
+
+        Always safe: until a move is finished nobody else may enter the cell it leaves.
+        The plan can't go on from there, so robots finish their moves and plan again.
+        """
+        if robot not in self.moving:
+            return False
+        self._event("cancel_move", robot=robot)
+        del self.moving[robot]
+        self._landed.discard(robot)
+        self._move_now(robot, self.pos[robot], back=True)
         return True
 
     @property
@@ -211,6 +241,16 @@ class LiveEngine(Engine):
         return {r: {self.pos[r]} | ({self.moving[r][2]} if r in self.moving else set()) for r in self.pos}
 
     # --- the step ---------------------------------------------------------------------
+
+    @property
+    def external(self) -> Set[str]:
+        return self._external
+
+    @external.setter
+    def external(self, robots) -> None:
+        self._external = set(robots)
+        if self._external:
+            self._event("external", robots=sorted(self._external))
 
     @property
     def cut_mode(self) -> str:
@@ -674,13 +714,14 @@ class LiveEngine(Engine):
         arrived_now = []
         for r in sorted(self.moving):
             k, left, to = self.moving[r]
-            if left <= 1:
+            if r in self._landed or (left <= 1 and r not in self.external):
+                self._landed.discard(r)
                 del self.moving[r]
                 self.pos[r] = to
                 self.progress[r] = k + 1
                 arrived_now.append(r)
             else:
-                self.moving[r] = (k, left - 1, to)
+                self.moving[r] = (k, max(1, left - 1), to)
         for r in sorted(self._deferred):
             if r not in self.moving:
                 self._move_now(r, self._deferred.pop(r))            # refused if the cell was taken meanwhile

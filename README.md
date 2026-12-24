@@ -6,6 +6,35 @@ Plans collision-free paths for several robots on a shared grid. Each robot has i
 
 *Six robots on a 22×16 grid with obstacles. Planned on their own, their paths would collide. CBS found and resolved 8 of these conflicts to produce the routes shown. Solid lines are the routes still ahead, faded lines the routes already travelled.*
 
+There are three versions, each building on the one before:
+
+| | |
+|---|---|
+| [**v1**](#v1-original-a-version-pygame) | One robot at a time finds its way with A* |
+| [**v2**](#v2-cbs-simulator-streamlit) | Robots plan together, so their paths never collide |
+| [**v3**](v3-live-replanning/) | Robots replan while they move, as the map changes under them |
+
+## v3: replanning while the world changes
+
+![Robots reroute around a person and a wall drawn while they move](v3-live-replanning/docs/v3-sim.gif)
+
+*Eight robots at different speeds. A person walks through (amber: where they are heading) and a wall is drawn across several routes. The robots replan without stopping.*
+
+- **Planning in time.** CBS finds the shortest plans, and LaCAM finds a valid one within milliseconds when CBS would take too long.
+- **Moving safely.** Robots run at their own speeds and keep only the plan's *order*, so running late never causes a collision. The planner works in a separate process.
+- **Seeing.** A camera pipeline turns a picture of a tabletop into the map, using printed markers and a photo of the empty table.
+- **Learning.** A small neural network tells shadows from objects. It collects its own hard cases, retrains in the background, and goes live only if it passes a test on every kind of scene.
+- **Driving robots.** Signed messages over a lossy radio, and a safe stop for every failure tested.
+
+**What is real and what isn't:** the planning, the engine and the simulator are complete. The camera, learning and robot parts are tested on rendered frames and simulated robots, not yet on a real camera or real robots. The [v3 README](v3-live-replanning/) has the measurements, the tests and the known limits.
+
+```bash
+cd v3-live-replanning
+pip install -r requirements.txt
+python scripts/simulator.py --person             # draw walls, drag robots, watch them replan
+python scripts/live.py --virtual --realism phone # the camera pipeline on a rendered table
+```
+
 ## How to run
 
 Tested with Python 3.12.
@@ -69,7 +98,7 @@ In v1, each agent plans its own A* route to a shared target. v2 builds on this b
 
 ## How it works
 
-CBS keeps paths collision-free with two layers that work together.
+This describes v2, the core idea all of v3 builds on. CBS keeps paths collision-free with two layers that work together.
 
 ### High level: CBS finds conflicts
 
@@ -110,9 +139,20 @@ v2-cbs-robot/
   demo.py             headless example
   tests/              pytest suite (CBS, A*, maps, placement)
   scripts/            record_demo.py: re-records the README GIF
+v3-live-replanning/
+  planner/            CBS, LaCAM and the fallback chain
+  engine/             replanning, execution, the planner process
+  sim/                pygame simulator
+  perception/         camera calibration, detection, the rendered table
+  learn/              the learned model and its improvement loop
+  robots/             protocol, reference firmware, fleet controller, simulated robots
+  live/ sources/ world/   the camera loop and what connects it to the engine
+  scripts/ tests/     tools, measurements and the test suite
 ```
 
 ## Known limitations
+
+These are v2's. The [v3 README](v3-live-replanning/) lists its own.
 
 - **The solver can give up.** CBS stops after 240 constraint-tree nodes or 3.5 seconds, and A* stops at a time horizon of `max(60, rows × cols)` steps. If no conflict-free set is found within those limits, the app reports "no plan" and the agents stay at their starts. This happens mostly with many agents on dense obstacle maps.
 - **No optimality claim when congestion is on.** A* minimises path length plus the congestion penalty, but CBS ranks nodes by path length only. With congestion off, this is standard CBS on sum-of-costs.
@@ -125,3 +165,5 @@ v2-cbs-robot/
 This project began a few years ago as a university AI assignment: build a grid world with at least three robots, obstacles, and start and goal positions, then show the robots finding their way to their goals. I designed and built that first version (v1) entirely on my own: the pygame interface, the grid and agent model, and the A* planner. It's still one of the projects I'm proudest of.
 
 v2 builds on it. I added Conflict-Based Search so the robots plan around each other instead of independently, plus a simulator for watching and inspecting the search. I used AI tools to help with parts of the v2 restructuring and visualisation.
+
+v3 is the step towards the real world: replanning while robots move, with a camera as the map. I set the goals and made the design decisions, and AI tools did much of the implementation, checked by tests and measurements at every step.

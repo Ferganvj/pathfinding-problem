@@ -462,6 +462,10 @@ class Engine:
                                       [(tup(c), a, b) for c, a, b in e["forecast"]])
                 elif e["kind"] == "move_robot":
                     eng.move_robot(e["robot"], tup(e["cell"]))
+                elif e["kind"] == "external":
+                    eng.external = set(e["robots"])
+                elif e["kind"] in ("finish_move", "cancel_move"):
+                    getattr(eng, e["kind"])(e["robot"])
                 elif e["kind"] == "service":
                     eng.service()
                 elif e["kind"] == "cut_mode":

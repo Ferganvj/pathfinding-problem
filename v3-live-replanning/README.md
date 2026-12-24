@@ -1,6 +1,17 @@
-# v3: live replanning (in progress)
+# v3: live replanning
 
-v3 will let robots keep moving and replan while the map changes, first from mouse clicks, later from a camera. The full plan is in [PLAN.md](PLAN.md), and the research reviews behind it are in [REVIEW.md](REVIEW.md).
+Robots keep moving and replan while the map changes. The map comes from mouse clicks in a simulator, or from a camera above a table. The full plan is in [PLAN.md](PLAN.md), and the research reviews behind it are in [REVIEW.md](REVIEW.md).
+
+| | What it does | State |
+|---|---|---|
+| **Planning** (M1, M2a) | CBS and LaCAM with a hard time limit | done |
+| **Moving** (M2b, M3) | Robots at different speeds, replanning mid-move; a simulator to play with | done |
+| **Seeing** (M4, M5) | A camera picture becomes the map; robots reroute around what it shows | done on a rendered table, **no real camera yet** |
+| **Moving obstacles** (M5b) | Plans around where a person is heading | done in the simulator, mixed on the camera path |
+| **Learning** (M7, M8) | A model that tells shadows from objects and improves itself in use | done on rendered frames, **no real footage yet** |
+| **Real robots** (M6) | Signed radio messages, and safe stops when anything fails | done against simulated robots, **no hardware yet** |
+
+Try it first: `python scripts/simulator.py --person` and `python scripts/live.py --virtual --realism phone` (see [Run](#run)).
 
 ## Status
 
@@ -126,7 +137,7 @@ There are also presets (`off`, `indoor`, `phone`, `harsh`) and three box colours
 Measured against these, the M4 pipeline had four weak spots. Each now has a perception option ([perception/pipeline.py](perception/pipeline.py), `DetectParams`), off by default there so M4 stays the reference:
 
 - **`lighting="local"`**: brightness is corrected per 64 px block (median over pixels that still match the table's colour) instead of once for the whole frame, so a moving bright patch no longer reads as obstacles.
-- **`robot_shadows`**: the direction and length of robots' shadows are estimated from the shadows themselves, and that area is masked along with the robot. No light direction is configured. Box shadows are left alone on purpose: a grey box and a shadow look alike, and missing a box is the worse error.
+- **`robot_shadows`**: the direction and length of robots' shadows are found by fitting the shadow's shape around all robots at once, and that area is masked along with the robot. No light direction is configured. Box shadows are left alone on purpose: a grey box and a shadow look alike, and missing a box is the worse error.
 - **`edges`**: a cell with new edges (not in the reference photo) counts as occupied. That finds boxes close to the table's colour by their outline.
 - **`marker_retry`**: a marker (robot or corner) that was just lost is looked for again around where it was, enlarged 2× with a finer detector.
 
@@ -139,17 +150,17 @@ The live window turns all four on. Results on the scripted 190-frame session, co
 | Effect | Pale boxes missed | False blocks (cardboard) | Robot markers dropped | ms per frame |
 |---|---|---|---|---|
 | none | 292 → 0 | 0 → 159 | 0 → 0 % | 19 → 27 |
-| shadows | 220 → 0 | 1408 → 1173 | 0 → 0 % | |
+| shadows | 220 → 0 | 1408 → 756 | 0 → 0 % | |
 | uneven | 292 → 0 | 0 → 159 | 0 → 0 % | |
 | drift | 244 → 0 | 3313 → 159 | 0 → 0 % | |
 | flicker | 292 → 0 | 0 → 159 | 0 → 0 % | |
 | blur | 292 → 0 | 118 → 161 | 58 → 24 % | |
 | jpeg | 292 → 0 | 0 → 159 | 9 → 0 % | |
-| phone preset | 220 → 0 | 1072 → 1272 | 68 → 7 % | |
-| harsh preset | 133 → 0 | 3266 → 2002 | 67 → 47 % | |
+| phone preset | 220 → 0 | 1072 → 932 | 68 → 7 % | |
+| harsh preset | 133 → 0 | 3266 → 1966 | 67 → 47 % | |
 
 - **Cardboard and grey boxes are never missed**, under any effect, with either setting. With the options on, pale boxes aren't missed either.
-- **The cost is false blocks and time.** On a clean image, the edge option adds about one false cell per frame: 145 of the 159 are next to a box, where an edge on a cell line counts for both cells. Under blur and the phone preset, the options add some false blocks too. That's the safe direction: a detour, not a collision. Perception takes about 8 ms more per frame.
+- **The cost is false blocks and time.** On a clean image, the edge option adds about one false cell per frame: 145 of the 159 are next to a box, where an edge on a cell line counts for both cells. Under blur they add some too. That's the safe direction: a detour, not a collision. Perception takes about 8 ms more per frame.
 - **Box shadows stay the main source of false blocks** (shadows, phone, harsh), and the harsh preset still loses almost half of the robot markers. Telling a shadow from a dark object is what M7's learned model is for (below).
 - **Robots whose marker is lost before it was ever seen** read as obstacles (BLOCKED), which is just as safe as UNKNOWN. A test checks that a robot without a visible marker is never on a FREE cell.
 
@@ -168,15 +179,15 @@ Single frames, on 135 sealed sessions that neither training nor tuning has seen 
 
 | Scenes | Occupied cells missed, classical → with model | Empty cells blocked, classical → with model |
 |---|---|---|
-| **All** (95 % interval) | **4.72 %** (4.0–5.5) → **0.12 %** (0.05–0.19) | **7.1 %** (6.4–7.8) → **3.6 %** (3.2–4.0) |
-| Boxes close to the table's colour | 13.5 % → 0.05 % | 8.5 % → 3.4 % |
-| Grey boxes | 1.3 % → 0 % | 8.3 % → 2.7 % |
-| Colours and sizes never trained on | 0 % → 0 % | 8.9 % → 4.2 % |
-| Shadows | 4.1 % → 0.13 % | 7.3 % → 3.1 % |
-| Phone stream | 5.1 % → 0.06 % | 8.6 % → 5.7 % |
-| Harsh light | 3.8 % → 0.66 % | 9.6 % → 6.7 % |
+| **All** (95 % interval) | **4.72 %** (4.0–5.5) → **0.12 %** (0.05–0.19) | **7.0 %** (6.4–7.8) → **3.7 %** (3.2–4.1) |
+| Boxes close to the table's colour | 13.5 % → 0.05 % | 8.5 % → 3.5 % |
+| Grey boxes | 1.4 % → 0 % | 8.2 % → 2.8 % |
+| Colours and sizes never trained on | 0 % → 0 % | 8.8 % → 4.1 % |
+| Shadows | 4.1 % → 0.06 % | 7.2 % → 3.2 % |
+| Phone stream | 5.1 % → 0.06 % | 8.6 % → 5.9 % |
+| Harsh light | 3.8 % → 0.66 % | 9.6 % → 6.8 % |
 
-Through the whole pipeline, on the scripted 190-frame session (`python scripts/realism_report.py --settings all model`), no obstacle was missed under any effect or box colour, with or without the model. False blocks with cardboard boxes went from 1173 to 285 with shadows, from 1272 to 664 with the phone preset and from 2002 to 1617 with the harsh one. The model adds about 9 ms per frame. `M` switches it in the live window.
+Through the whole pipeline, on the scripted 190-frame session (`python scripts/realism_report.py --settings all model`), no obstacle was missed under any effect or box colour, with or without the model. False blocks with cardboard boxes went from 756 to 285 with shadows, from 932 to 578 with the phone preset and from 1966 to 1622 with the harsh one. The model adds about 9 ms per frame. `M` switches it in the live window.
 
 **M8 is done on the virtual table: the model improves itself while the system is used** ([learn/improve.py](learn/improve.py)). The live window does this by default (`--no-improve` turns it off):
 
@@ -187,11 +198,32 @@ Through the whole pipeline, on the scripted 190-frame session (`python scripts/r
 5. **Trial.** It watches along for 300 frames without having a say, and fails if it keeps clearing a cell that holds an object.
 6. **Live,** automatically. It is watched for another 900 frames and taken back at once if it fails the same check.
 
-`python scripts/improve_demo.py` shows one full turn, starting from a model that has never seen a shadow or a phone-like stream. After two minutes of use (120 saved cases) it had replaced itself: on sealed sessions, false blocks went from 8.1 % to 6.6 %, and misses stayed the same within noise (0.09 % and 0.11 %). A deliberately damaged model was refused. While this was being built, the gate also turned away several candidates that traded a few more misses for fewer false blocks, as it should.
+`python scripts/improve_demo.py` shows one full turn, starting from a model that has never seen a shadow or a phone-like stream. After two minutes of use (120 saved cases) it had replaced itself: on sealed sessions, false blocks went from 8.1 % to 7.0 %, and misses stayed the same within noise (0.09 % and 0.08 %). A deliberately damaged model was refused. While this was being built, the gate also turned away several candidates that traded a few more misses for fewer false blocks, as it should.
 
 What none of this changes: the shield, the time filter and the combination rule work the same whichever model is live. What is still open: everything here is learned and tested on rendered frames, and on a real camera steps 2 to 4 need a test set labelled by a person.
 
 **Still to do for M5,** with a camera: run the checks above on the real table and measure the real latency end to end. The scripts are ready: [scripts/calibrate.py](scripts/calibrate.py) for the rig, [scripts/measure_latency.py](scripts/measure_latency.py) for the camera, and [scripts/record_session.py](scripts/record_session.py) for the first real regression clips.
+
+**M6 is done against simulated robots** ([robots/](robots/)). No robots have been bought yet. Everything around them is built, and only the hardware is made up: the simulated robots run at uneven speeds, slip a little, and are reached over a radio that delays, loses and repeats messages.
+
+![Simulated robots seen by the rendered camera, with failures along the way](docs/v3-robots.gif)
+
+*Six simulated robots. A box lands on the table, the camera goes dark, the controller crashes and is replaced, and R5 can't be reached for a while. Left: the rendered camera. Right: what the engine plans on. Recorded with [scripts/robots_demo.py](scripts/robots_demo.py).*
+
+- **A move ends when the camera says so** ([robots/fleet.py](robots/fleet.py)). The engine works as before, but a move is finished only when the robot reports it *and* its marker is seen in the new cell. Until then the robot keeps both cells, and nobody else enters them.
+- **Robots hold,** mid-move if need be, while there is no fresh picture, while their marker can't be seen, or while something is in the cell they are entering. If it is still there after 1.5 s, the robot goes back to the cell it came from and gets a new plan.
+- **Everything stops,** until someone resets it, when a robot is seen more than 25 mm off its line, when a robot reports an emergency stop, or when one is ordered.
+- **The robot's own rules** ([robots/firmware.py](robots/firmware.py)) don't trust the controller: no heartbeat for 0.3 s and it stops, at most one cell per command, its own speed limit, and an emergency stop that only a reset clears.
+- **Messages are signed** ([robots/protocol.py](robots/protocol.py)) with HMAC-SHA256 and a key per session. Forged, changed, repeated, late or recorded messages are dropped.
+- **Tests** ([tests/test_robots.py](tests/test_robots.py)): 12 random layouts with 4 to 8 robots at 20 % message loss all arrive without touching. Then things are broken on purpose: the controller dies, a robot can't be reached, the camera goes dark or loses the table, a marker is hidden, a robot drives off course or jams, a box lands in front of one, an eavesdropper replays everything ever sent. Each ends in a safe stop, and the robots carry on once it is over. One test runs the whole chain on rendered frames with the learned model.
+
+`python scripts/robots_demo.py` runs six robots through a series of these failures (`--video out.mp4` films it).
+
+*Found while building this,* by the tests above:
+
+- **A recorded greeting could end a robot's session.** An eavesdropper couldn't steer a robot, but could cut it off. A new session now replaces the old one only when the first message signed with its key arrives.
+- **Two connection bugs** that only a lossy radio shows: a late answer crossing a repeated greeting left the two sides with different keys, and the reconnect timer was reset by normal traffic.
+- **Robots were boxed in by their own shadows.** The estimate of where the light is was up to 27 mm off, so the edge of a robot's shadow blocked the cell beside it. It now fits the whole shadow shape and was within 5 mm in five different lights, with no cells blocked around the robots (up to 12 before).
 
 **M5b is done in the simulator, and works but is not yet a clear win on the camera path:** moving obstacles ([world/tracks.py](world/tracks.py), [engine/live.py](engine/live.py)). Until now a person was just cells that turn blocked and free again, so plans changed with nearly every step they took. Now robots plan around where the person is heading. `F` switches it in both windows.
 
@@ -217,7 +249,7 @@ What none of this changes: the shield, the time filter and the combination rule 
 
 | Hand speed | Replans | Time under the hand (robot-frames) | Stopped (robot-ticks) |
 |---|---|---|---|
-| 1 cell/s | 26.3 → 35.8 | 68 → 42 | 47 → 51 |
+| 1 cell/s | 26.3 → 34.1 | 68 → 42 | 47 → 51 |
 | 2 cells/s | 41.2 → 39.4 | 120 → 109 | 40 → 51 |
 | 4 cells/s | 55.2 → 44.6 | 173 → 161 | 42 → 55 |
 
@@ -226,7 +258,7 @@ What none of this changes: the shield, the time filter and the combination rule 
 *Found while building this,* three bugs, fixed outright:
 
 - **Plans could be starved.** Every map change threw away the plan being computed. When changes came faster than plans, hardly any plan was ever used. A plan under way is now finished, and checked against the latest map when it arrives.
-- **The per-robot cut could leave robots behind.** Joining plans padded robots that were behind with waits, and the commit horizon counted those waits as steps. Under constant replanning, some robots committed only to waiting. The committed moves are now re-timed when plans are joined, and the horizon counts moves. With a fast person and a planner that takes 0.2 s, robots had been reaching 4 goals a minute; now they reach about 80. The table under *Switchable replanning* was measured before this.
+- **The per-robot cut could leave robots behind.** Joining plans padded robots that were behind with waits, and the commit horizon counted those waits as steps. Under constant replanning, some robots committed only to waiting. The committed moves are now re-timed when plans are joined, and the horizon counts moves. With a fast person and a planner that takes 0.2 s, robots had been reaching 4 goals a minute; now they reach about 80.
 - **The scripted person** stopped for good after one crossing instead of walking back.
 
 **Switchable replanning.** Two engine features change how a reroute happens. Both can be chosen at start (`--cut`, `--no-eager`, `--horizon`) and switched while running (K and E, in the live window and the simulator):
@@ -234,20 +266,22 @@ What none of this changes: the shield, the time filter and the combination rule 
 - **Commit cut** (`--cut per-robot|shared`). *Shared*, the M2b behaviour, picks one cut step for all robots. When a robot's committed steps cross the new obstacle, every robot first finishes its current move and stops. *Per-robot* (closer to Hönig et al. 2019) gives each robot its own cut. A robot commits up to `--horizon` moves of its route, stopping short of any newly blocked cell. Commits are then cut back until no committed move waits on one that isn't, which keeps the joined plan deadlock-free. Robots the change doesn't touch keep moving while the planner works.
 - **Eager planning** (`--no-eager` turns it off). The engine also plans between ticks: a map change is sent to the planner the frame it arrives, and a result is used the frame it lands, instead of waiting for the next 10 Hz tick each time. Robots still only move on ticks. These calls are recorded, so replays stay exact.
 
-Same setup as above, one minute per mode, 8–11 reroutes each (single runs, so the tails are rough):
+Measured live on the virtual table with [scripts/measure_reroute.py](scripts/measure_reroute.py): 4 robots, a 60 ms camera delay, a box dropped onto a route every 2.5 s, 45 s per mode, 13–21 reroutes each (single runs, so the tails are rough):
 
-| Mode | Seen → new plan (median) | p95 | Waiting at a cut, per robot | Goals reached |
+| Mode | Seen → new plan (median) | p95 | Waiting at a cut, per robot and minute | Goals per minute |
 |---|---|---|---|---|
-| Shared cut, ticks only (M2b) | 573 ms | 689 ms | 1.9 s | 43 |
-| Shared cut, eager | 369 ms | 574 ms | 1.4 s | 46 |
-| Per-robot cut, ticks only | 374 ms | 627 ms | 1.5 s | 44 |
-| **Per-robot cut, eager** (default) | **112 ms** | **332 ms** | **0.1 s** | **53** |
+| Shared cut, ticks only (M2b) | 345 ms | 698 ms | 1.8 s | 59 |
+| Shared cut, eager | 123 ms | 456 ms | 1.6 s | 60 |
+| Per-robot cut, ticks only | 257 ms | 310 ms | 0.2 s | 64 |
+| **Per-robot cut, eager** (default) | **116 ms** | **130 ms** | **0.0 s** | **59** |
+
+The default's worst cases are what improved most: 95 % of reroutes take 130 ms or less, most of which is the camera's delay and perception. Goals per minute don't differ beyond chance in runs this short.
 
 The engine's own default stays *shared, ticks only*, as the reference behaviour; the live window and the simulator start in *per-robot, eager*. The random-sequence tests draw the cut mode at random and also switch it and call the between-tick planning mid-run, so every combination is checked against the same rules.
 
 *Found while building this:* two real bugs, both fixed outright.
 
-- **LaCAM ran past its budget.** It ran a breadth-first search from every goal twice before checking the clock: once to confirm goals are reachable and once for its distance tables. The one-shot `solve_lacam` also started its clock only after that set-up. With 60 robots it took up to 56 ms on a 20 ms budget, and a timing test failed. The tables are now computed once, the search is faster, and the clock starts first: LaCAM now answers within 2 ms of its budget. CBS shares the same tables. The live system's fallback chain always started its clock first, so it wasn't affected. The benchmark tables above predate this speed-up and weren't re-run.
+- **LaCAM ran past its budget.** It ran a breadth-first search from every goal twice before checking the clock: once to confirm goals are reachable and once for its distance tables. The one-shot `solve_lacam` also started its clock only after that set-up. With 60 robots it took up to 56 ms on a 20 ms budget, and a timing test failed. The tables are now computed once, the search is faster, and the clock starts first: LaCAM now answers within 2 ms of its budget. CBS shares the same tables. The live system's fallback chain always started its clock first, so it wasn't affected.
 - **A moving robot's step.** For a robot in the middle of a move, the engine took the move's start step from `progress`. When the plan waits before that move, that is too early, so a cut could place the robot a few steps behind where it was. It now uses the step the move ends on. The shared cut had the same flaw. With a delayed planner, as in the live window, it failed 1 run in 180 on the replan test layouts, and 0 after the fix.
 
 ## Run
@@ -312,6 +346,14 @@ python scripts/benchmark.py
 
 `fetch_movingai.py` downloads four maps from the [MovingAI MAPF benchmark](https://movingai.com/benchmarks/mapf/index.html) (Stern et al. 2019) into `data/`, which git ignores, and checks each file against a pinned SHA-256. Without them, the benchmark runs the random layouts only.
 
+```bash
+python scripts/robots_demo.py                    # simulated robots through a series of failures
+python scripts/train_floor.py                    # render the data, train the floor model, score it (about 7 minutes)
+python scripts/improve_demo.py                   # one full turn of the self-improvement loop (about 4 minutes)
+```
+
+`measure_crossings.py`, `measure_hand.py`, `measure_reroute.py` and `realism_report.py` in `scripts/` reproduce the tables above.
+
 ## Benchmark
 
 100 ms budget, on this laptop, in a single process. "Solved" counts only plans returned within the budget.
@@ -323,13 +365,13 @@ Random layouts from v2's map generator, 30 per row:
 | Layouts | Robots | v2 | v3 basic | v3 |
 |---|---|---|---|---|
 | 22×16, 10% walls | 8 | 28/30 | 30/30 | 30/30 |
-| 22×16, 20% walls | 8 | 20/30 | 28/30 | 29/30 |
-| 22×16, 30% walls | 8 | 7/30 | 14/30 | 20/30 |
+| 22×16, 20% walls | 8 | 19/30 | 28/30 | 29/30 |
+| 22×16, 30% walls | 8 | 7/30 | 14/30 | 22/30 |
 | tabletop 12×8, 10% walls | 6 | 29/30 | 30/30 | 30/30 |
 | tabletop 12×8, 10% walls | 8 | 27/30 | 29/30 | 29/30 |
 | tabletop 12×8, 20% walls | 6 | 22/30 | 24/30 | 28/30 |
 | tabletop 12×8, 20% walls | 8 | 15/30 | 18/30 | 27/30 |
-| **All** | | **148/210 (70%)** | **173/210 (82%)** | **193/210 (92%)** |
+| **All** | | **147/210 (70%)** | **173/210 (82%)** | **195/210 (93%)** |
 
 MovingAI maps, the first k robots of 10 "random" scenarios per row:
 
@@ -337,18 +379,18 @@ MovingAI maps, the first k robots of 10 "random" scenarios per row:
 |---|---|---|---|---|
 | empty-16-16 | 8 | 10/10 | 10/10 | 10/10 |
 | empty-16-16 | 16 | 4/10 | 6/10 | 9/10 |
-| empty-16-16 | 24 | 0/10 | 0/10 | 6/10 |
+| empty-16-16 | 24 | 0/10 | 0/10 | 7/10 |
 | random-32-32-10 | 8 | 8/10 | 8/10 | 9/10 |
 | random-32-32-10 | 16 | 2/10 | 5/10 | 8/10 |
-| random-32-32-10 | 24 | 0/10 | 0/10 | 5/10 |
+| random-32-32-10 | 24 | 0/10 | 1/10 | 7/10 |
 | random-32-32-20 | 8 | 9/10 | 10/10 | 10/10 |
-| random-32-32-20 | 16 | 4/10 | 5/10 | 7/10 |
+| random-32-32-20 | 16 | 3/10 | 6/10 | 7/10 |
 | room-32-32-4 | 8 | 8/10 | 8/10 | 9/10 |
-| room-32-32-4 | 16 | 0/10 | 2/10 | 6/10 |
-| **All** | | **45/100** | **54/100** | **79/100** |
+| room-32-32-4 | 16 | 0/10 | 3/10 | 6/10 |
+| **All** | | **44/100** | **57/100** | **82/100** |
 
 - **Plan quality is unchanged.** Every layout v2 solved, v3 solved too, and the plan cost was identical on all of them.
-- **The time limit holds.** v3 returned at most 4 ms past its budget, mostly 1–2 ms. v2's 95th-percentile time reached 185 ms on one row, because its A* can't be interrupted.
+- **The time limit holds.** v3 returned at most 5 ms past its budget, mostly 0–2 ms. v2's 95th-percentile time reached 196 ms on one row, because its A* can't be interrupted.
 - **The speed-ups matter most on crowded maps.** For example, on the 12×8 tabletop with 20% walls and 8 robots, v3 solves 27 of 30, against 18 without the speed-ups.
 - **Rotations are rare in practice.** None of v2's plans in these runs contained one. [tests/test_planner.py](tests/test_planner.py) shows a case where plain CBS returns one and v3 rules it out.
 
@@ -358,13 +400,13 @@ Same layouts, 100 ms budget (`python scripts/benchmark.py --planners "v3,lacam,c
 
 | Layouts | CBS | LaCAM | Chain (LaCAM, then CBS) |
 |---|---|---|---|
-| Random layouts (210) | 195 | 209 | 209 |
+| Random layouts (210) | 196 | 209 | 209 |
 | MovingAI maps (100) | 82 | 100 | 100 |
-| **All** | **277/310 (89%)** | **309/310 (100%)** | **309/310 (100%)** |
+| **All** | **278/310 (90%)** | **309/310 (100%)** | **309/310 (100%)** |
 
-- LaCAM's 95th-percentile time was 58 ms or less on every row, and usually under 30 ms.
+- LaCAM's 95th-percentile time was 26 ms or less on every row, and usually under 10 ms.
 - **Plan cost:** LaCAM's plans cost 1–18% more than CBS's optimal plans, depending on the row (sum of arrival times, on layouts both solved).
-- **The chain** solves everything LaCAM solves. On the 276 layouts CBS can solve, it returned the optimal plan on 268 (97%); the misses are the most crowded MovingAI rows, where CBS ran out of time and the chain kept LaCAM's plan. When CBS can't finish, the chain uses about 90 ms of its 100: CBS stops 10 ms early, because it can run a few milliseconds past its own deadline.
+- **The chain** solves everything LaCAM solves. On the 277 layouts CBS solved, it returned the optimal plan on 272 (98%); the misses are the most crowded MovingAI rows, where CBS ran out of time and the chain kept LaCAM's plan. When CBS can't finish, the chain uses about 90 ms of its 100: CBS stops 10 ms early, because it can run a few milliseconds past its own deadline.
 - **Order changed in M2a part 2.** With CBS first (part 1), the chain solved 307/310, because LaCAM only got the second half of the budget. LaCAM-first also fixes a case the engine's random tests found: a robot parked in the only entrance to another's goal, which LaCAM can't solve in 20 s and CBS solves at once.
 - **A known hard pattern for LaCAM:** goals in a dead end whose only way in passes over other robots' goals, so the robots must arrive deepest-goal-first. One random test layout (22×16, 20 robots) has this. CBS and LaCAM both fail on it, even with 10–20 s. Planning robots one at a time, farthest from their goal first, solves it immediately. LaCAM is complete, but its search is exhaustive, and in Python it explores only about 2,000 configurations per second.
 

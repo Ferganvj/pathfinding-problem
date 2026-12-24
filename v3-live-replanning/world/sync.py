@@ -48,10 +48,11 @@ class SyncReport:
 
 class MapSync:
     def __init__(self, engine, stale_s: float = 0.5, robots_as_obstacles: bool = True,
-                 predict: bool = False, tick_s: float = 0.1):
+                 predict: bool = False, tick_s: float = 0.1, own_markers=()):
         self.engine = engine
         self.stale_s = stale_s
         self.robots_as_obstacles = robots_as_obstacles
+        self.own_markers = set(own_markers)             # robots the engine itself drives: not obstacles
         self.camera_walls: Set[Cell] = set()
         self.last_healthy_t: Optional[float] = None
         self.stops = 0
@@ -84,7 +85,7 @@ class MapSync:
         moving, windows = self._follow(snap, blocked, unknown, now)
         bad = blocked | unknown
         if self.robots_as_obstacles:
-            blocked |= {r.cell for r in snap.robots.values()}
+            blocked |= {r.cell for m, r in snap.robots.items() if m not in self.own_markers}
             bad |= blocked
         blocked, unknown = blocked - moving, unknown - moving
         rep = SyncReport(unknown=len(unknown))

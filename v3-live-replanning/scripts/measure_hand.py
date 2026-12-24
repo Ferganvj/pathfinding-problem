@@ -25,12 +25,18 @@ os.environ.setdefault("SDL_VIDEODRIVER", "dummy")
 os.environ.setdefault("PYGAME_HIDE_SUPPORT_PROMPT", "1")
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from learn import one_thread  # noqa: E402
+
+one_thread()
+
 import numpy as np  # noqa: E402
 
 FPS, START_S, SWEEP_S = 30, 2.0, 14.0
 
 
 def run(job) -> dict:
+    import cv2
+    cv2.setNumThreads(1)                                    # the runs side by side already fill the processor
     seed, predict, speed = job
     from live.app import LiveApp, LiveSettings
     from perception.synth import Renderer, default_rig
