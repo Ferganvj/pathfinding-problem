@@ -21,7 +21,10 @@ reference behaviour), for what the realism effects in perception/synth.py expose
 - `lighting="local"`: a smooth brightness field per region instead of one gain
   per frame, for light that changes unevenly (a lamp, a window, a passing cloud).
 - `robot_shadows`: estimate where the light is from the shadows next to the
-  robots, and mask each robot's shadow along with its body.
+  robots. What looks like a robot's own shadow then doesn't block a cell, but it
+  doesn't clear one either: something grey could stand in it. The cell keeps the
+  state it had, unless the learned model can tell. Cells that were blocked before
+  the robot came stay blocked.
 - `edges`: a cell with new edges that the empty table didn't have counts as
   occupied, which catches objects close in colour to the table.
 - `marker_retry`: a marker (robot or corner) missed in the full frame is looked
@@ -45,7 +48,7 @@ import numpy as np
 
 from world import BLOCKED, FREE, UNKNOWN, RobotSeen, Snapshot
 
-from .cells import CLEAR, MOVING, OCCUPIED, CellFilter, FilterParams, inflate
+from .cells import AMBIGUOUS, CLEAR, MOVING, OCCUPIED, CellFilter, FilterParams, inflate
 from .rig import CameraModel, TableSpec, aruco_dictionary, pixels_to_plane
 from .table import TableTracker, topdown_maps
 
@@ -94,6 +97,7 @@ class Perception:
         self.shadow_offset: Optional[np.ndarray] = None     # estimated robot-shadow offset (mm), or None
         self._shadow_votes = 0
         self._shapes = None                                 # see _shadow_shapes
+        self._alone = np.zeros((spec.rows, spec.cols), bool)    # cells that got blocked with no robot near
         self.retried = 0                                    # markers found by marker_retry
         self._ref_grad: Optional[np.ndarray] = None
         self.filter = CellFilter(spec.rows, spec.cols, filt)
@@ -158,21 +162,17 @@ class Perception:
 
     def _ask_model(self, obs, lab, gain, rmask, lost) -> np.ndarray:
         from learn.combine import combine
-        from learn.features import to_cells
+        from learn.features import to_cells, with_oddness
         from learn.model import cell_scores
         s = self.spec
-        f = self.last_features = self._features(lab, self.last_topdown, gain)
-        covered = cv2.resize(rmask.astype(np.float32), (f.shape[1], f.shape[0]), interpolation=cv2.INTER_AREA) > 0.02
-        f[covered] = 0                                      # under a robot: nothing to judge
+        f = self._features(lab, self.last_topdown, gain)
         if self.normal_table is None:
             self._learn_normal([self.reference_bgr])
-        # Only cells the classical view blocks can be cleared, so only those need the check
-        # (all of them when the features are kept for labelled data).
-        check = np.ones((s.rows, s.cols), bool) if self.keep_features else self.last_occupied
-        self.last_normal = np.zeros((s.rows, s.cols), bool)
-        if check.any():
-            odd = self.normal_table.score(to_cells(f, s.rows, s.cols)[check])
-            self.last_normal[check] = np.where(to_cells(covered, s.rows, s.cols)[check], 0, odd).max(-1) <= 1
+        covered = cv2.resize(rmask.astype(np.float32), (f.shape[1], f.shape[0]), interpolation=cv2.INTER_AREA) > 0.02
+        odd = np.where(covered, 0, self.normal_table.score(f))
+        f = self.last_features = with_oddness(f, odd)
+        f[covered] = 0                                      # under a robot: nothing to judge
+        self.last_normal = to_cells(odd, s.rows, s.cols).max(-1) <= 1
         self.last_scores = {}
         if self.shadow_model is not None:
             b, c = cell_scores(self.shadow_model, f, s.rows, s.cols)
@@ -270,8 +270,10 @@ class Perception:
         g = np.arange(-half + step / 2, half, step)
         gx, gy = np.meshgrid(g, g)
         h, w = shade.shape
-        # +1 for a shaded pixel, -1 for a lit one, 0 where a robot is or the table ends
-        value = np.where(rmask, 0.0, np.where(shade, 1.0, -1.0)).astype(np.float32)
+        # +1 for a shaded pixel, -1 for a lit one, 0 where a robot is, the table ends, or something
+        # stood before any robot came: that isn't a robot's shadow
+        known = cv2.resize(self._alone.astype(np.uint8), (w, h), interpolation=cv2.INTER_NEAREST).astype(bool)
+        value = np.where(rmask | known, 0.0, np.where(shade, 1.0, -1.0)).astype(np.float32)
         total, size = np.zeros(len(offsets), np.float32), np.zeros(len(offsets), np.float32)
         for x, y in centres:
             px, py = ((x + gx) * p.px_per_mm).astype(int), ((y + gy) * p.px_per_mm).astype(int)
@@ -388,6 +390,8 @@ class Perception:
         """Take the reference from several frames of the empty table (their median)."""
         labs, tds = [], []
         for f in frames:
+            if self._wrong_size(f):
+                return False, self._wrong_size(f)
             table, robots = self.markers(f)
             res = self.tracker.update(table)
             if not res.healthy:
@@ -433,13 +437,23 @@ class Perception:
         self._ref_grad = self._ref_gray = self.normal_table = None
         return True, f"reference refreshed (brightness ×{g:.2f})"
 
+    def _wrong_size(self, frame) -> str:
+        """A lens calibration only holds for the picture size it was made with."""
+        h, w = frame.shape[:2]
+        return "" if (w, h) == tuple(self.cam.size) else \
+            f"the picture is {w}×{h}, but the calibration is for {self.cam.size[0]}×{self.cam.size[1]}"
+
     # --- the frame -------------------------------------------------------------------
 
     def process(self, frame: np.ndarray, t: float) -> Snapshot:
         s, p = self.spec, self.p
+        self.last_features, self.last_scores = None, {}     # nothing about this frame is known yet
         timings: Dict[str, float] = {}
         t0 = time.perf_counter()
         self.frame_no += 1
+        wrong = self._wrong_size(frame)
+        if wrong:
+            return Snapshot(t, self.frame_no, np.full((s.rows, s.cols), UNKNOWN, np.uint8), healthy=False, note=wrong)
         gray = frame if frame.ndim == 2 else cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
         table, robot_px = self.markers(gray)
         if p.marker_retry:                                  # corner markers too: two missing stop everything
@@ -496,29 +510,39 @@ class Perception:
         timings["rectify"] = time.perf_counter() - t1
         t1 = time.perf_counter()
         centres = [r.xy_mm for r in robots.values()] + [self._last_seen[m][1] for m in lost]
-        rmask = self._robot_mask(centres)
+        body = rmask = self._robot_mask(centres, with_shadows=False)
         if p.lighting == "local":
-            gain = self._gain_field(lab, ~rmask)
+            gain = self._gain_field(lab, ~self._robot_mask(centres))
             g = float(np.median(gain))
         else:
             g = gain = self._gain(lab, self.reference, ~rmask)
         lab[..., 0] /= gain
-        if p.robot_shadows and robots:
-            body = self._robot_mask([r.xy_mm for r in robots.values()], with_shadows=False)
-            self._estimate_shadow(lab, body, [r.xy_mm for r in robots.values()])
-            rmask = self._robot_mask(centres)               # now with the (updated) shadows
-        diff = (self._lab_distance(lab, self.reference) > p.diff_thresh) & ~rmask
+        if p.robot_shadows and centres:
+            if robots:
+                self._estimate_shadow(lab, body, [r.xy_mm for r in robots.values()])
+            rmask = self._robot_mask(centres)               # bodies and where their shadows should be
+        diff = (self._lab_distance(lab, self.reference) > p.diff_thresh) & ~body
         diff = cv2.morphologyEx(diff.astype(np.uint8), cv2.MORPH_OPEN, self._kernel).astype(bool)
         frac = self._cell_fraction(diff)
+        # Darker without a change of colour, where a robot's shadow should be: may be just that.
+        shade = rmask & (lab[..., 0] < self.reference[..., 0]) & (
+            np.hypot(lab[..., 1] - self.reference[..., 1], lab[..., 2] - self.reference[..., 2]) < 10)
+        sure = self._cell_fraction(diff & ~shade)
         if p.edges:
             td_gray = cv2.cvtColor(self.last_topdown, cv2.COLOR_BGR2GRAY)
-            edge_mask = cv2.dilate(rmask.astype(np.uint8), self._kernel, iterations=3).astype(bool)
-            edges = self._new_edges(td_gray, gain) & ~edge_mask
-            # an edge on or near a cell boundary counts for the cells on both sides
-            if p.edge_spread_px:
-                n = 2 * p.edge_spread_px + 1
-                edges = cv2.dilate(edges.astype(np.uint8), np.ones((n, n), np.uint8)).astype(bool)
-            frac = np.maximum(frac, np.where(self._cell_fraction(edges) >= p.edge_frac, 1.0, 0.0))
+            found = self._new_edges(td_gray, gain)
+            # a robot's shadow has edges of its own: near it, they prove nothing either way
+            for mask, name in ((body, "all"), (rmask, "sure")):
+                edges = found & ~cv2.dilate(mask.astype(np.uint8), self._kernel, iterations=3).astype(bool)
+                # an edge on or near a cell boundary counts for the cells on both sides
+                if p.edge_spread_px:
+                    n = 2 * p.edge_spread_px + 1
+                    edges = cv2.dilate(edges.astype(np.uint8), np.ones((n, n), np.uint8)).astype(bool)
+                hit = np.where(self._cell_fraction(edges) >= p.edge_frac, 1.0, 0.0)
+                if name == "all":
+                    frac = np.maximum(frac, hit)
+                else:
+                    sure = np.maximum(sure, hit)
         moving = np.zeros_like(frac, bool)
         if self._prev_lab is not None:
             excl = rmask | (self._prev_mask if self._prev_mask is not None else False)
@@ -528,14 +552,18 @@ class Perception:
         self._prev_lab, self._prev_mask = lab, rmask
         # no middle ground: a sliver of an obstacle in a cell still blocks it
         obs = np.where(frac < p.clear_frac, CLEAR, OCCUPIED).astype(np.uint8)
-        self.last_occupied, self.last_robot_mask = obs == OCCUPIED, rmask
+        self.last_occupied, self.last_robot_mask = obs == OCCUPIED, body
+        obs[(obs == OCCUPIED) & (sure < p.clear_frac) & ~self._alone] = AMBIGUOUS
         obs[moving] = MOVING
         if self._wants_features():
             t2 = time.perf_counter()
-            obs = self._ask_model(obs, lab, gain, rmask, lost)
+            obs = self._ask_model(obs, lab, gain, body, lost)
             timings["model"] = time.perf_counter() - t2
         self.last_obs = obs
         states = self.filter.update(obs)
+        near = self._around([s.cell_of(*c) for c in centres])
+        near |= self._around([c for c in zip(*np.nonzero(near)[::-1])]) if centres else near    # a shadow can reach two cells
+        self._alone = (states == BLOCKED) & (self._alone | ~near)
         for m in lost:
             cx, cy = s.cell_of(*self._last_seen[m][1])
             states[max(cy - 1, 0):cy + 2, max(cx - 1, 0):cx + 2] = UNKNOWN

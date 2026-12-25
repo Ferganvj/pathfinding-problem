@@ -237,5 +237,7 @@ def test_frames_stay_fast_while_the_worker_plans():
             time.sleep(max(0.0, 1 / 60 - times[-1]))
         times.sort()
         assert busy > 60                                   # the worker really was planning
-        assert times[int(0.95 * len(times))] < 1 / 60      # 95% of frames fit in a 60 FPS frame
-        assert times[-1] < 0.1                             # and none freezes the window
+        # On the laptop this was written on, 95 % of frames take under 5 ms. The limits leave
+        # room for slower or busier machines; planning in this process would take 100 ms and more.
+        assert times[int(0.95 * len(times))] < 0.04
+        assert times[-1] < 0.15

@@ -1,2 +1,7 @@
 # Downloaded benchmark data (scripts/fetch_movingai.py)
 data/
+# What docs/iphone.md has you make: yours alone, and photos can show your home
+photos/
+camera.json
+reference.png
+sheets.pdf

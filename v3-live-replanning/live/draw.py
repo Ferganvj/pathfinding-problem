@@ -192,7 +192,7 @@ class LiveView:
             else:
                 c = self.gc(pos)
             pygame.draw.circle(screen, col, c, int(cell * 0.34))
-            if eng.stall.get(rid, 0) > 0:
+            if eng.stall.get(rid, 0) > 0 or rid in getattr(eng, "halted", ()):
                 pygame.draw.circle(screen, INK, c, int(cell * 0.44), 2 * k)
             self.text(screen, rid, self.f_label, (255, 255, 255), c, "center")
         pygame.draw.rect(screen, BORDER, (gx0, gy0, gw, gh), k)

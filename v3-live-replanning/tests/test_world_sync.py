@@ -55,7 +55,7 @@ def test_an_unhealthy_snapshot_stops_every_robot_and_keeps_the_map():
     sync = MapSync(eng)
     sync.apply(snap(0.0, blocked=[(3, 1)]))
     rep = sync.apply(snap(0.1, healthy=False))
-    assert rep.stopped == ["A", "B"] and all(eng.stall[r] > 0 for r in "AB")
+    assert rep.stopped == ["A", "B"] and eng.halted == {"A", "B"}
     assert (3, 1) in eng.walls
 
 
@@ -64,7 +64,7 @@ def test_stale_snapshots_stop_every_robot():
     sync = MapSync(eng, stale_s=0.5)
     assert sync.watchdog(0.0) == ["A", "B"]               # nothing seen yet
     sync.apply(snap(1.0))
-    eng.stall.clear()
+    assert not eng.halted
     assert sync.watchdog(1.4) == []
     assert sync.watchdog(1.6) == ["A", "B"]
 
@@ -72,15 +72,21 @@ def test_stale_snapshots_stop_every_robot():
 def test_a_robot_under_an_unknown_cell_stops_and_the_others_carry_on():
     eng = engine()
     rep = MapSync(eng).apply(snap(0.0, unknown=[(0, 0)]))
-    assert rep.stopped == ["A"] and "B" not in eng.stall
+    assert rep.stopped == ["A"] and eng.halted == {"A"}
 
 
-def test_stops_do_not_pile_up():
+def test_a_stop_lasts_until_a_good_picture_lifts_it():
+    """However few pictures there are, and without the stops piling up."""
     eng = engine()
     sync = MapSync(eng)
     for i in range(5):
         sync.apply(snap(i * 0.03, healthy=False))
-    assert eng.stall["A"] == 1
+    for _ in range(10):
+        eng.tick()
+    assert eng.pos == {"A": (0, 0), "B": (0, 3)} and not eng.moving
+    sync.apply(snap(0.2))
+    eng.tick()
+    assert len(eng.moving) == 2
 
 
 def test_robots_the_camera_sees_are_obstacles():

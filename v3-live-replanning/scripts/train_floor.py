@@ -47,7 +47,7 @@ def main() -> None:
         print(f"trained in {time.time() - t:.0f} s -> {BASE} ({BASE.stat().st_size // 1024} KB)", flush=True)
     sealed = root / "sealed.npz"
     if not sealed.exists():
-        make_frames(30_000, 135, KINDS, workers=args.workers).save(sealed)
+        make_frames(30_000, 165, KINDS, workers=args.workers).save(sealed)
     test, model = Frames.load(sealed), FloorModel.load(BASE)
     scores = {"classical": report(None, test), "with model": report(model, test)}
     print(table(scores))

@@ -41,12 +41,11 @@ class Sim:
         self.keys = {r: new_key() for r in starts}
         self.robots = {r: Robot(r, self.keys[r], self.centre(c), pace=self.rng.uniform(0.7, 1.15), seed=seed + i)
                        for i, (r, c) in enumerate(sorted(starts.items()))}
-        self.engine = LiveEngine(rows, cols, set(), dict(starts), dict(goals), planner=deterministic_planner(2000),
-                                 speeds={r: 6 for r in starts}, horizon=2, cut="per-robot")
-        self.sync = MapSync(self.engine, own_markers=self.markers.values(), predict=predict)
+        self.goals, self.predict = dict(goals), predict
         self.said: List[str] = []
         self.new_controller()
         self.camera_on, self.table_seen, self.hidden = True, True, set()
+        self.hidden_is_floor = False                          # a hidden marker without the usual UNKNOWN around it
         self.camera_delay_s, self.frame_s = camera_delay_s, 1 / fps
         self._film: deque = deque()
         self._next_frame = self._next_tick = 0.0
@@ -55,7 +54,13 @@ class Sim:
         self._look = self._direct if camera == "direct" else self._rendered(camera_noise)
 
     def new_controller(self) -> None:
-        """As after a crash of the program: same robots, nothing remembered but the keys."""
+        """The program starts, or starts again after a crash. It knows the keys and the goals;
+        where the robots are, it has to see."""
+        self.engine = LiveEngine(self.rows, self.cols, set(), {}, {}, planner=deterministic_planner(2000), horizon=2,
+                                 cut="per-robot")
+        for r in sorted(self.robots):
+            self.engine.add_absent(r, self.goals[r], speed=6)
+        self.sync = MapSync(self.engine, own_markers=self.markers.values(), predict=self.predict)
         self.fleet = Fleet(self.engine, self.keys, self.markers, lambda r, d: self.radio.send("robot", r, d, self.now),
                            cell_mm=self.cell, say=self.said.append)
 
@@ -75,6 +80,8 @@ class Sim:
             c = (int(bot.x // self.cell), int(bot.y // self.cell))
             if r in self.hidden:
                 lost.append(self.markers[r])
+                if self.hidden_is_floor:
+                    continue
                 s[max(c[1] - 1, 0):c[1] + 2, max(c[0] - 1, 0):c[0] + 2] = UNKNOWN
             else:
                 seen[self.markers[r]] = RobotSeen(c, (bot.x + self.rng.gauss(0, 1), bot.y + self.rng.gauss(0, 1)))
@@ -151,7 +158,7 @@ class Sim:
     def arrived(self) -> bool:
         """In the real world, not just on paper."""
         return self.engine.arrived and all(
-            math.dist((b.x, b.y), self.centre(self.engine.goals[r])) < 12 for r, b in self.robots.items())
+            math.dist((b.x, b.y), self.centre(self.goals[r])) < 6 for r, b in self.robots.items())
 
     def moving(self) -> List[str]:
         return [r for r, b in self.robots.items() if b.state == "moving"]

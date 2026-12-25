@@ -6,11 +6,12 @@ sure it is. Outputs are temperature-scaled on held-out sessions, and the three
 cell thresholds are set there too:
 
 - `clear_below`: a cell the classical pipeline blocks may be cleared only if every
-  network calls every tile in it floor with at least this confidence. It is set by
-  conformal risk control (Angelopoulos et al. 2022): on sessions like the
-  calibration ones, the expected share of occupied cells cleared stays at or below
-  `RISK`. Under other conditions that isn't promised, which is why the anomaly
-  check (learn/anomaly.py) and the improvement loop exist.
+  network puts the chance of an object below this, for every tile in it. It is never
+  above `SURE` (10 %), and lower where conformal risk control (Angelopoulos et al.
+  2022) asks for it: on sessions like the calibration ones, the expected share of
+  occupied cells cleared stays at or below `RISK`. That covers one model on one
+  calibration set. It isn't promised for another kind of table, nor for the best of
+  many candidates; the anomaly check (learn/anomaly.py) and the gate are for those.
 - `unknown_above`, `block_above`: a cell the classical pipeline calls clear becomes
   UNKNOWN or BLOCKED above these, set so floor cells rarely reach them.
 
@@ -32,9 +33,10 @@ import numpy as np
 
 from .features import N_FEATURES, NAMES
 
+SURE = 0.1
 RISK = 0.02                              # most occupied cells the model may clear, in expectation
 FALSE_UNKNOWN, FALSE_BLOCK = 0.002, 0.0005   # share of floor cells that may read UNKNOWN / BLOCKED
-HIDDEN = (96, 48)
+HIDDEN = (128, 64)
 Net = List[Tuple[np.ndarray, np.ndarray]]
 
 
@@ -154,7 +156,7 @@ def _train_net(x, y, w, seed, epochs, batch=4096, lr=5e-3) -> Net:
     return net
 
 
-def train(x: np.ndarray, y: np.ndarray, seed: int = 0, members: int = 5, epochs: int = 12,
+def train(x: np.ndarray, y: np.ndarray, seed: int = 0, members: int = 5, epochs: int = 14,
           miss_weight: float = 1.0) -> FloorModel:
     """Fit the ensemble on tiles `x` with labels `y` (1: not floor). Both kinds of tile
     weigh the same in total; the price of missing an object is set in `calibrate`, not here."""
@@ -232,7 +234,7 @@ def calibrate(model: FloorModel, cal: CalibrationSet, risk: float = RISK, live: 
     sessions = [s for s in np.unique(cal.session) if risky[cal.session == s].any()]
     n = len(sessions)
     model.clear_below = 0.0
-    for lam in np.concatenate([np.geomspace(1e-4, 0.05, 25), np.linspace(0.06, 0.5, 23)]):
+    for lam in np.geomspace(1e-4, SURE, 30):
         cleared = (clear < lam) & cal.normal
         loss = [float(cleared[cal.session == s][risky[cal.session == s]].mean()) for s in sessions]
         if n and (sum(loss) + 1) / (n + 1) <= risk:

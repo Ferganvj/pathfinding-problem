@@ -55,6 +55,16 @@ class Registry:
         version = version or self.live
         return None if version is None else FloorModel.load(self.root / f"{version}.npz")
 
+    def load_live(self) -> Optional[FloorModel]:
+        """The live model or, if its file is damaged, the newest earlier one that isn't. None if there is none."""
+        while self.live is not None:
+            try:
+                return self.load()
+            except (OSError, ValueError, KeyError) as e:
+                if self.roll_back(f"can't be loaded: {e}") is None:
+                    break
+        return None
+
     # --- changes ---------------------------------------------------------------------------
 
     def add(self, model: FloorModel) -> str:

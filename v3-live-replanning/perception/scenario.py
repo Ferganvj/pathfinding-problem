@@ -232,3 +232,30 @@ def score_session(truth, frames, params=None, rig=None, model=None):
             elif got.cell != (cx, cy) or np.hypot(got.xy_mm[0] - r.x, got.xy_mm[1] - r.y) > 3:
                 report["robots"].append((f, r.marker_id))
     return report
+
+
+def beside_session(model=None, effect: str = "indoor", params=None) -> int:
+    """A robot drives up to a grey box and stops right beside it, on the shadow side and on the
+    other, with nobody else on the table. Returns in how many frames the box's cell was reported FREE."""
+    from .pipeline import DetectParams, Perception
+    from .synth import Realism, Renderer, default_rig
+    from world import FREE
+    spec, cam, pose = default_rig()
+    params = params or DetectParams(lighting="local", robot_shadows=True, edges=True, marker_retry=True, learned=True)
+    free = 0
+    for side, light in ((1, 180.0), (1, 0.0), (-1, 180.0)):              # which side the box is on; where the light is
+        for grey in ((120, 124, 126), (90, 90, 92), (185, 190, 194)):
+            real = Realism.preset("off" if effect == "none" else effect)
+            real.light_azimuth_deg = light
+            rend = Renderer(spec, cam, pose, seed=3, realism=real)
+            per = Perception(spec, cam, params)
+            per.set_model(model)
+            ok, msg = per.capture_reference([rend.render(Scene()) for _ in range(3)])
+            assert ok, msg
+            box = Box(300 + side * 55 - 20, 205, 300 + side * 55 + 20, 245, 40, grey)
+            cell = spec.cell_of(300 + side * 55, 225)
+            for i in range(28):                              # drives up in a third of a second, then stands
+                x = 300 - side * 120 * max(0.0, 1 - i / 10)
+                snap = per.process(rend.render(Scene(boxes=[box], robots=[Robot(10, x, 225)])), i / 30)
+                free += int(i > 3 and snap.states[cell[1], cell[0]] == FREE)
+    return free

@@ -3,11 +3,14 @@
 A *session* is one table with its own light, camera quality and reference photo;
 a few random scenes are rendered in it. The renderer knows which pixels show the
 table top, so every tile gets an exact label that owes nothing to the classical
-pipeline. Tiles on an object's edge or under a robot are left out ("ignore").
+pipeline. Only tiles on an object's edge or under a robot's body are left out
+("ignore"). The area where a robot's shadow is expected counts like any other: what
+stands there must be found too ("beside" has boxes right next to robots).
 
-Splits are by session, never by frame. The named kinds of session are the test
-slices from PLAN.md. "new" has objects in colours and sizes that training never
-contains.
+Every session has its own table top (colour, grain, printed lines or none) and its own
+camera position. Splits are by session, never by frame. The named kinds of session are
+the test slices from PLAN.md. Two of them never occur in training: "new" has objects
+in other colours and sizes, "table" has wooden table tops.
 """
 from __future__ import annotations
 
@@ -21,9 +24,9 @@ from typing import Dict, List, Optional, Sequence, Tuple
 import cv2
 import numpy as np
 
-KINDS = ("clean", "shadows", "hands", "pale", "grey", "new", "drift", "phone", "harsh")
-TRAIN_KINDS = tuple(k for k in KINDS if k != "new") + ("mixed", "mixed", "mixed", "mixed")
-TABLE_BGR = (196, 204, 208)
+KINDS = ("clean", "shadows", "hands", "pale", "grey", "beside", "new", "table", "drift", "phone", "harsh")
+UNSEEN = ("new", "table")
+TRAIN_KINDS = tuple(k for k in KINDS if k not in UNSEEN) + ("mixed", "mixed", "mixed", "mixed")
 
 
 @dataclass
@@ -64,9 +67,10 @@ class Frames:
         return h.hexdigest()
 
 
-def _colour(rng, kind: str) -> Tuple[int, int, int]:
-    if kind == "pale":
-        return tuple(int(np.clip(c + rng.uniform(-22, 6) + rng.uniform(-4, 4), 0, 255)) for c in TABLE_BGR)
+def _colour(rng, kind: str, table=(196, 204, 208)) -> Tuple[int, int, int]:
+    if kind == "pale":                                   # close to this table's own colour
+        shift = rng.uniform(-22, 6)
+        return tuple(int(np.clip(c + shift + rng.uniform(-4, 4), 0, 255)) for c in table)
     if kind == "grey":
         g = rng.uniform(50, 185)
         return tuple(int(np.clip(g + rng.uniform(-4, 4), 0, 255)) for _ in range(3))
@@ -82,7 +86,7 @@ def random_realism(rng, kind: str):
     light = dict(light_azimuth_deg=float(rng.uniform(0, 360)), light_elevation_deg=float(rng.uniform(35, 75)))
     if kind == "clean":
         return Realism()
-    if kind in ("shadows", "hands", "new", "grey", "pale"):
+    if kind in ("shadows", "hands", "new", "grey", "pale", "beside", "table"):
         return Realism(shadows=float(rng.uniform(0.2, 0.6)), uneven=float(rng.uniform(0, 0.15)), **light)
     if kind == "drift":
         return Realism(uneven=float(rng.uniform(0.1, 0.3)), drift_s=float(rng.uniform(4, 20)), flicker=0.03, **light)
@@ -98,7 +102,31 @@ def random_realism(rng, kind: str):
                    jpeg=int(rng.choice([0, rng.integers(45, 95)])), **light)
 
 
-def random_scene(rng, kind: str, spec):
+def random_table(rng, kind: str):
+    """A table top. Wood is kept for the "table" slice; the rest is paper, card, plastic, a printed mat."""
+    from perception.synth import TableLook
+    seed = int(rng.integers(1 << 31))
+    if kind == "table":
+        b = rng.uniform(70, 150)
+        return TableLook((b, b * rng.uniform(1.15, 1.4), b * rng.uniform(1.35, 1.75)), grain=float(rng.uniform(0, 6)),
+                         grid=0.0, streaks=float(rng.uniform(6, 16)), seed=seed)
+    light = rng.uniform(110, 235)
+    tint = rng.uniform(-14, 14, 3)
+    return TableLook(tuple(float(np.clip(light + t, 60, 245)) for t in tint), grain=float(rng.choice([0, rng.uniform(2, 14)])),
+                     grain_px=float(rng.uniform(1.5, 6)), grid=float(rng.choice([0, rng.uniform(0.4, 2.0)])), seed=seed)
+
+
+def random_rig(rng):
+    """The example table, seen from a slightly different place each time."""
+    from perception.rig import Pose
+    from perception.synth import default_rig
+    spec, cam, _ = default_rig()
+    at = spec.width_mm / 2 + rng.uniform(-35, 35), spec.height_mm / 2 + rng.uniform(-20, 20)
+    return spec, cam, Pose.looking_down(at, float(rng.uniform(760, 900)), tilt_deg=tuple(rng.uniform(-4, 4, 2)),
+                                        yaw_deg=float(rng.uniform(-4, 4)))
+
+
+def random_scene(rng, kind: str, spec, table=(196, 204, 208)):
     from perception.synth import Box, Hand, Robot, Scene
     W, H = spec.width_mm, spec.height_mm
     boxes = []
@@ -109,13 +137,23 @@ def random_scene(rng, kind: str, spec):
             w, d = d, w
         x, y = rng.uniform(-w / 3, W - 2 * w / 3), rng.uniform(-d / 3, H - 2 * d / 3)
         look = kind if kind in ("pale", "grey", "new") else str(rng.choice(["warm", "warm", "grey", "pale"]))
-        boxes.append(Box(x, y, x + w, y + d, float(rng.uniform(8, 110)), _colour(rng, look)))
+        boxes.append(Box(x, y, x + w, y + d, float(rng.uniform(8, 110)), _colour(rng, look, table)))
     robots, ids = [], list(spec.robot_ids)
     for _ in range(int(rng.integers(0, 4))):
         x, y = rng.uniform(25, W - 25), rng.uniform(25, H - 25)
         if all(not (b.x0 - 25 < x < b.x1 + 25 and b.y0 - 25 < y < b.y1 + 25) for b in boxes) \
                 and all(np.hypot(x - r.x, y - r.y) > 45 for r in robots):
             robots.append(Robot(ids.pop(int(rng.integers(len(ids)))), float(x), float(y), float(rng.uniform(0, 360))))
+    if kind == "beside":                                 # a box right next to a robot, often in its shadow
+        if not robots:
+            robots.append(Robot(ids.pop(), float(rng.uniform(100, W - 100)), float(rng.uniform(100, H - 100))))
+        for r in robots:
+            a, size = rng.uniform(0, 2 * np.pi), rng.uniform(25, 60)
+            gap = spec.robot_radius_mm + size * 0.6 + rng.uniform(3, 20)
+            x, y = r.x + gap * np.cos(a), r.y + gap * np.sin(a)
+            if all(np.hypot(x - q.x, y - q.y) > spec.robot_radius_mm + size * 0.6 for q in robots):
+                boxes.append(Box(x - size / 2, y - size / 2, x + size / 2, y + size / 2, float(rng.uniform(15, 80)),
+                                 _colour(rng, str(rng.choice(["grey", "grey", "pale", "warm"])), table)))
     hands = []
     if rng.random() < (1.0 if kind == "hands" else 0.2):
         hands.append(Hand(float(rng.uniform(-40, W + 40)), float(rng.uniform(-40, H + 40)), float(rng.uniform(40, 140))))
@@ -127,7 +165,7 @@ def tile_truth(per, objects: np.ndarray, spec):
     from .features import TILES_PER_CELL
     seen = cv2.remap(objects.astype(np.float32), *per._maps, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
     robot = per.last_robot_mask.astype(np.float32)
-    seen = np.where(robot > 0, 0, seen)
+    seen = np.where(robot > 0, 0, seen)                   # `robot` is the bodies only, never their shadows
     shape = (spec.cols * TILES_PER_CELL, spec.rows * TILES_PER_CELL)
     share, under = (cv2.resize(a, shape, interpolation=cv2.INTER_AREA) for a in (seen, robot))
     tiles = np.where(share > 0.35, 1, np.where(share < 0.02, 0, -1)).astype(np.int8)
@@ -140,12 +178,13 @@ def tile_truth(per, objects: np.ndarray, spec):
 def make_session(job) -> Optional[Frames]:
     """(session number, kind, frames) → labelled frames. The number is also the random seed."""
     from perception.pipeline import DetectParams, Perception
-    from perception.synth import Renderer, Scene, default_rig
+    from perception.synth import Renderer, Scene
     number, kind, n = job
     cv2.setNumThreads(1)
     rng = np.random.default_rng([number, 77])
-    spec, cam, pose = default_rig()
-    rend = Renderer(spec, cam, pose, seed=number, realism=random_realism(rng, kind))
+    spec, cam, pose = random_rig(rng)
+    look = random_table(rng, kind)
+    rend = Renderer(spec, cam, pose, seed=number, realism=random_realism(rng, kind), look=look)
     per = Perception(spec, cam, DetectParams(lighting="local", robot_shadows=True, edges=True, marker_retry=True))
     per.keep_features = True
     rend._frames = int(rng.integers(0, 600))
@@ -155,7 +194,7 @@ def make_session(job) -> Optional[Frames]:
     rows: Dict[str, List] = {f.name: [] for f in fields(Frames)}
     for i in range(n):
         rend._frames += int(rng.integers(0, 150))        # time passes: drifting light moves on
-        img = rend.render(random_scene(rng, kind, spec))
+        img = rend.render(random_scene(rng, kind, spec, look.colour))
         per.forget_motion()                              # scenes don't follow from one another
         snap = per.process(img, 10.0 * i)
         if not snap.healthy:
@@ -168,6 +207,25 @@ def make_session(job) -> Optional[Frames]:
     if not rows["session"]:
         return None
     return Frames(**{k: np.array(v) for k, v in rows.items()})
+
+
+def _session_tiles(job):
+    number, kind, frames, per_frame = job
+    data = make_session((number, kind, frames))
+    if data is None:
+        return None
+    x, y = training_tiles(data, per_frame, seed=number)
+    return x.astype(np.float16), y.astype(np.int8)
+
+
+def make_tiles(first: int, sessions: int, kinds: Sequence[str], frames: int = 8, per_frame: int = 400,
+               workers: int = 8) -> Tuple[np.ndarray, np.ndarray]:
+    """Training tiles only, sampled where they are rendered: whole frames wouldn't fit in memory."""
+    import multiprocessing as mp
+    jobs = [(first + i, kinds[i % len(kinds)], frames, per_frame) for i in range(sessions)]
+    with ProcessPoolExecutor(workers, mp_context=mp.get_context("spawn")) as ex:
+        parts = [p for p in ex.map(_session_tiles, jobs) if p is not None]
+    return np.concatenate([x for x, _ in parts]), np.concatenate([y for _, y in parts])
 
 
 def make_frames(first: int, sessions: int, kinds: Sequence[str], frames: int = 8, workers: Optional[int] = 8) -> Frames:

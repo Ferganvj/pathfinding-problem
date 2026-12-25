@@ -95,6 +95,17 @@ class Realism:
 
 
 @dataclass
+class TableLook:
+    """What the table top looks like. The defaults are the table every test was written against."""
+    colour: Tuple[float, float, float] = (196, 204, 208)   # BGR
+    grain: float = 6.0                                     # strength of the random pattern (before smoothing)
+    grain_px: float = 3.0                                  # its size
+    grid: float = 1.0                                      # strength of the printed cell lines, 0: none
+    streaks: float = 0.0                                   # wood: long darker lines along the table
+    seed: int = 7
+
+
+@dataclass
 class Scene:
     boxes: List[Box] = field(default_factory=list)
     robots: List[Robot] = field(default_factory=list)
@@ -105,7 +116,8 @@ class Scene:
 
 class Renderer:
     def __init__(self, spec: TableSpec, cam: CameraModel, pose: Pose, seed: int = 0, noise: float = 2.0,
-                 realism: Optional[Realism] = None):
+                 realism: Optional[Realism] = None, look: Optional[TableLook] = None):
+        self.look = look or TableLook()
         self.spec, self.cam, self.pose = spec, cam, pose
         self.noise = noise
         self.realism = realism or Realism()
@@ -131,17 +143,22 @@ class Renderer:
         m = s.corner_offset_mm + s.corner_marker_mm
         self.tex_x0, self.tex_y0 = -m, -m
         tw, th = int((s.width_mm + 2 * m) * k), int((s.height_mm + 2 * m) * k)
-        rng = np.random.default_rng(7)
-        base = np.array([196, 204, 208], np.float32)       # light grey-beige table top
-        grain = cv2.GaussianBlur(rng.normal(0, 6, (th, tw)).astype(np.float32), (0, 0), 3)
+        look = self.look
+        rng = np.random.default_rng(look.seed)
+        base = np.array(look.colour, np.float32)           # by default a light grey-beige table top
+        grain = cv2.GaussianBlur(rng.normal(0, look.grain, (th, tw)).astype(np.float32), (0, 0), look.grain_px)
+        if look.streaks:
+            wood = cv2.GaussianBlur(rng.normal(0, 1, (th, tw)).astype(np.float32), (0, 0), sigmaX=90, sigmaY=2.5)
+            grain = grain + look.streaks * wood / max(float(wood.std()), 1e-6)
         tex = np.clip(base[None, None, :] + grain[..., None], 0, 255).astype(np.uint8)
+        line = tuple(float(v) for v in np.clip(base - look.grid * np.array([16, 18, 18]), 0, 255))
         # faint grid lines, as a printed mat might have
-        for c in range(s.cols + 1):
+        for c in range(s.cols + 1 if look.grid else 0):
             x = int((c * s.cell_mm - self.tex_x0) * k)
-            cv2.line(tex, (x, int(-self.tex_y0 * k)), (x, int((s.height_mm - self.tex_y0) * k)), (180, 186, 190), 1)
-        for r in range(s.rows + 1):
+            cv2.line(tex, (x, int(-self.tex_y0 * k)), (x, int((s.height_mm - self.tex_y0) * k)), line, 1)
+        for r in range(s.rows + 1 if look.grid else 0):
             y = int((r * s.cell_mm - self.tex_y0) * k)
-            cv2.line(tex, (int(-self.tex_x0 * k), y), (int((s.width_mm - self.tex_x0) * k), y), (180, 186, 190), 1)
+            cv2.line(tex, (int(-self.tex_x0 * k), y), (int((s.width_mm - self.tex_x0) * k), y), line, 1)
         d = aruco_dictionary()
         size = int(s.corner_marker_mm * k)
         for mid, (cx, cy) in s.corner_centres().items():

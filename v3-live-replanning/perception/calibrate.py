@@ -37,6 +37,54 @@ def board_image(px_per_mm: float = 10.0) -> np.ndarray:
     return board().generateImage((int(w * px_per_mm), int(h * px_per_mm)), marginSize=0, borderBits=1)
 
 
+class Photographer:
+    """Picks calibration photos out of a video: sharp, with enough of the board in view, and
+    each from a clearly different position, so that together they cover the picture."""
+
+    def __init__(self, want: int = 20, min_corners: int = 12, min_sharp: float = 60.0, still_px: float = 3.0):
+        self.want, self.min_corners, self.min_sharp, self.still_px = want, min_corners, min_sharp, still_px
+        self.taken: List[np.ndarray] = []
+        self._views: List[np.ndarray] = []
+        self._before = None
+        self._det = cv2.aruco.CharucoDetector(board())
+        self.corners = None                                  # the board's corners in the last frame, for drawing
+
+    @property
+    def done(self) -> bool:
+        return len(self.taken) >= self.want
+
+    def offer(self, frame: np.ndarray) -> str:
+        """Look at one frame and keep it if it is useful. Returns what to tell the person."""
+        gray = frame if frame.ndim == 2 else cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        corners, ids, _, _ = self._det.detectBoard(gray)
+        self.corners = corners
+        before, self._before = self._before, None
+        if ids is None or len(ids) < self.min_corners:
+            return "show the whole board"
+        pts, ids = corners.reshape(-1, 2), ids.ravel()
+        self._before = dict(zip(ids.tolist(), pts))
+        if before is None:
+            return "hold still"
+        moved = [np.hypot(*(p - before[i])) for i, p in self._before.items() if i in before]
+        if not moved or np.median(moved) > self.still_px:
+            return "hold still"
+        x0, y0 = np.maximum(pts.min(0).astype(int), 0)
+        x1, y1 = pts.max(0).astype(int) + 1
+        if cv2.Laplacian(gray[y0:y1, x0:x1], cv2.CV_64F).var() < self.min_sharp:
+            return "blurry: hold still, or refocus"
+        # where the board is, how large, and how tilted: the outer corners say all three
+        H, _ = cv2.findHomography(board().getChessboardCorners()[ids][:, :2], pts)
+        if H is None:
+            return "show the whole board"
+        w, h = board_size_mm()
+        view = cv2.perspectiveTransform(np.array([[[0, 0], [w, 0], [w, h], [0, h]]], np.float64), H)[0]
+        if any(np.abs(view - v).mean() < 0.035 * gray.shape[1] for v in self._views):
+            return "good, now move or tilt the board"
+        self._views.append(view)
+        self.taken.append(frame.copy())
+        return f"photo {len(self.taken)} of {self.want}"
+
+
 @dataclass
 class CalibrationResult:
     camera: CameraModel
@@ -55,6 +103,9 @@ def calibrate(images: Sequence[np.ndarray], min_corners: int = 8) -> Calibration
     rejected = 0
     for img in images:
         gray = img if img.ndim == 2 else cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+        if size is not None and size != gray.shape[::-1]:
+            raise ValueError(f"the photos have different sizes ({size[0]}×{size[1]} and {gray.shape[1]}×{gray.shape[0]}): "
+                             "take them all from the same stream")
         size = gray.shape[::-1]
         corners, ids, _, _ = det.detectBoard(gray)
         if ids is None or len(ids) < min_corners:

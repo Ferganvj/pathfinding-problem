@@ -21,6 +21,7 @@ import cv2
 
 from perception.logger import SessionLogger, camera_settings
 from perception.rig import TableSpec
+from sources.camera import open_camera, without_password
 
 
 def main(argv=None):
@@ -38,9 +39,9 @@ def main(argv=None):
     args = ap.parse_args(argv)
 
     dev = int(args.device) if args.device.isdigit() else args.device
-    cap = cv2.VideoCapture(dev)
+    cap = open_camera(dev)
     if not cap.isOpened():
-        sys.exit(f"can't open camera {args.device}")
+        sys.exit(f"can't open camera {without_password(args.device)}")
     cap.set(cv2.CAP_PROP_FRAME_WIDTH, args.width)
     cap.set(cv2.CAP_PROP_FRAME_HEIGHT, args.height)
     table = TableSpec.load(args.table) if args.table else None

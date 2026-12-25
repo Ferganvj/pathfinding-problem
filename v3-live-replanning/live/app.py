@@ -73,6 +73,7 @@ class LiveApp:
         self.threaded = threaded
         self.perception = Perception(spec, cam, st.detect)
         self._per_lock = threading.Lock()
+        self.log: Deque[LogLine] = deque(maxlen=8)
         self.improver = None                                # learn.improve.SelfImprover, once started
         self.rng = random.Random(st.seed)
         if robots is None:
@@ -86,9 +87,12 @@ class LiveApp:
                                  speeds={r: self.rng.randint(*st.speeds) for r in self.ids},
                                  cut=st.cut, horizon=st.horizon)
         if st.improve_dir is not None:
-            from learn.improve import SelfImprover
-            self.improver = SelfImprover(self.perception, st.improve_dir, st.improve, say=self._say_later)
-        elif st.detect.learned:
+            from learn.improve import InUse, SelfImprover
+            try:
+                self.improver = SelfImprover(self.perception, st.improve_dir, st.improve, say=self._say_later)
+            except InUse as e:
+                self._say(f"Not learning here: {e}")
+        if self.improver is None and st.detect.learned:
             from learn.registry import BASE
             from learn.model import FloorModel
             if BASE.exists():
@@ -96,7 +100,7 @@ class LiveApp:
         self.sync = MapSync(self.engine, stale_s=st.stale_s, predict=st.predict, tick_s=st.tick_s)
         self.snapshot: Optional[Snapshot] = None
         self.frame = None                                   # the frame the snapshot came from
-        self.log: Deque[LogLine] = deque(maxlen=8)
+        self._asked = -1e9                                  # when we last asked whether the table is really empty
         self.latencies: List[float] = []                    # seen → new plan in force, seconds
         self.paused = False
         self._acc = 0.0
@@ -116,7 +120,12 @@ class LiveApp:
         with self._per_lock:
             snap = self.perception.process(frame.image, frame.t)
             if self.improver is not None:
-                self.improver.after_frame(frame, snap)
+                try:
+                    self.improver.after_frame(frame, snap)
+                except Exception as e:                     # learning may fail; seeing must go on
+                    self._say_later(f"Learning is off until restart: {type(e).__name__}: {e}")
+                    self.improver.close()
+                    self.improver = None
             return snap
 
     def _perceive_loop(self) -> None:
@@ -149,7 +158,8 @@ class LiveApp:
             self.source.stop()
 
     def capture_reference(self, timeout: float = 3.0) -> Tuple[bool, str]:
-        """Take the empty-table reference from the next few frames."""
+        """Take the empty-table reference from the next few frames. If the table didn't look empty
+        a moment ago, it asks to be called again: a box in the reference would become invisible."""
         frames, seq, first = [], self._last_seq, None
         deadline = self.clock() + timeout
         while len(frames) < self.settings.reference_frames and self.clock() < deadline:
@@ -160,13 +170,20 @@ class LiveApp:
         if len(frames) < self.settings.reference_frames:
             return False, "not enough frames from the camera"
         with self._per_lock:
-            per = self.perception
-            if self.improver is not None and per.reference is not None and per.process(first.image, first.t).healthy:
+            per, before, busy = self.perception, None, 0
+            if per.reference is not None and per.process(first.image, first.t).healthy:
                 before = per.last_features, per.last_occupied, per.last_normal    # as the old reference shows it
-            else:
-                before = None
+                # What the light can't explain. Shadows and a changed lamp pass the empty-table check.
+                looks_empty = per.last_normal if per.last_features is not None else np.zeros_like(per.last_occupied)
+                busy = int((per.last_occupied & ~looks_empty).sum())
+            if busy and first.t - self._asked > 10.0:
+                self._asked = first.t
+                why = f"{busy} cells don't look empty. Clear the table, or press B again if it is clear"
+                self._say(why)
+                return False, why
             ok, why = per.capture_reference(frames)
-            if ok and before is not None:                 # accepted: so that was an empty table in today's light
+            if ok and before is not None and before[0] is not None and not busy and self.improver is not None:
+                # accepted, and nothing spoke against it: an empty table in today's light
                 per.last_features, per.last_occupied, per.last_normal = before
                 self.improver.collector.add_empty(per, first.t)
         self._say("Reference taken" if ok else f"Reference refused: {why}")
@@ -190,7 +207,11 @@ class LiveApp:
         """A person says the map is wrong about a cell. It becomes a training case; the map itself isn't overruled."""
         if self.improver is None or self.snapshot is None or not self.snapshot.healthy:
             return None
-        is_floor = self.snapshot.states[cell[1], cell[0]] != 0                 # shown blocked: they say it's floor
+        shown = self.snapshot.states[cell[1], cell[0]]
+        if shown == UNKNOWN:                               # "wrong" could mean either: don't guess
+            self._say("That cell is unknown just now. Try again once it is blocked or free")
+            return None
+        is_floor = bool(shown == BLOCKED)                  # shown blocked, and wrong: so it's floor
         with self._per_lock:
             if not self.improver.collector.add_correction(self.perception, cell, is_floor, self.snapshot.t):
                 return None

@@ -14,6 +14,8 @@ the driver actually accepted.
 """
 from __future__ import annotations
 
+import os
+import re
 import threading
 import time
 from dataclasses import dataclass
@@ -21,6 +23,27 @@ from typing import Callable, Dict, Optional
 
 import cv2
 import numpy as np
+
+
+def open_camera(device):
+    """`cv2.VideoCapture`, with network video as fresh as possible rather than smooth.
+
+    OpenCV takes these options from the environment when a stream is opened. They are
+    set for that moment only: with them, a video file would lose its first frame.
+    """
+    name = "OPENCV_FFMPEG_CAPTURE_OPTIONS"
+    if "://" not in str(device) or name in os.environ:
+        return cv2.VideoCapture(device)
+    os.environ[name] = "rtsp_transport;tcp|fflags;nobuffer|flags;low_delay|timeout;5000000"
+    try:
+        return cv2.VideoCapture(device)
+    finally:
+        del os.environ[name]
+
+
+def without_password(device) -> str:
+    """A stream URL fit for the screen, logs and screenshots."""
+    return re.sub(r"(?<=//)[^/@]*@", "", str(device))
 
 
 @dataclass
@@ -33,7 +56,7 @@ class Frame:
 
 class CameraSource:
     def __init__(self, device="0", width: int = 1280, height: int = 720, fps: float = 30.0, lock: bool = True,
-                 open_fn: Callable = cv2.VideoCapture, reconnect_s: float = 1.0, clock: Callable[[], float] = time.monotonic):
+                 open_fn: Callable = open_camera, reconnect_s: float = 1.0, clock: Callable[[], float] = time.monotonic):
         self.device = int(device) if isinstance(device, str) and device.isdigit() else device
         self.width, self.height, self.fps, self.lock = width, height, fps, lock
         self.open_fn, self.reconnect_s, self.clock = open_fn, reconnect_s, clock

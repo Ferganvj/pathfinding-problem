@@ -41,8 +41,9 @@ Differences from the synchronous `Engine` (M2a):
   If no plan fits the forecast, the obstacle's cells count as blocked for
   `REACTIVE_TICKS` ticks, which is the behaviour without a forecast.
 - Real robots (M6): moves of robots in `external` don't end by the clock but when
-  `finish_move()` says so. Until then the robot keeps both cells. `cancel_move()` is for
-  a robot that went back to the cell it came from.
+  `finish_move()` says so. Until then the robot keeps both cells. A robot that can't be
+  counted on (silent, stuck, off its place) is taken out of the plan with `leave()`, its
+  cells blocked for the others, and comes back with `join()`.
 - The planner is either a function (synchronous, as in M2a) or an object with
   `submit()` and `poll()`, such as `PlannerWorker` (a separate process). Only one
   job runs at a time; changes that arrive meanwhile are checked when its result
@@ -88,6 +89,7 @@ class LiveEngine(Engine):
     def __init__(self, rows: int, cols: int, blocked: Set[Cell], robots: Dict[str, Cell], goals: Dict[str, Cell],
                  planner=None, stability_gain: int = 3, speeds: Optional[Dict[str, int]] = None,
                  horizon: int = 0, watchdog_ticks: int = 60, cut: str = "shared"):
+        self.out: Dict[str, Dict] = {}                               # robots not in the plan: goal, speed, cells
         super().__init__(rows, cols, blocked, robots, goals, planner=planner, stability_gain=stability_gain)
         self.speeds = {r: max(1, int((speeds or {}).get(r, 1))) for r in self.pos}
         self.horizon = horizon
@@ -114,6 +116,7 @@ class LiveEngine(Engine):
         self._between: Optional[Tuple[bool, str, str]] = None        # what service() did since the last tick
         self.external: Set[str] = set()                              # robots whose moves end by finish_move()
         self._landed: Set[str] = set()
+        self.halted: Set[str] = set()                                # robots that may not start a move, see halt()
         self.waiting_ticks = 0                                       # robot-ticks spent waiting at a cut
         self.passing: Set[Cell] = set()                              # cells moving obstacles with a forecast are in
         self.forecast: Dict[Cell, List[Tuple[int, int]]] = {}       # cell -> [(from tick, until tick)]
@@ -189,11 +192,9 @@ class LiveEngine(Engine):
             return True
         return self._move_now(robot, cell)
 
-    def _move_now(self, robot: str, cell: Cell, back: bool = False) -> bool:
+    def _move_now(self, robot: str, cell: Cell) -> bool:
         busy = set(self.pos.values()) | {m[2] for m in self.moving.values()}
-        if back:
-            pass
-        elif cell in self.blocked or cell in self.passing or cell in busy:
+        if cell in self.blocked or cell in self.passing or cell in busy:
             return False
         self.pos[robot] = cell
         self._waited.pop(robot, None)
@@ -206,8 +207,7 @@ class LiveEngine(Engine):
         self._failed_key = None
         self._drain = bool(self.moving)
         self._dirty = True
-        if not back:
-            self.moved_robots.append((self.tick_no, robot, cell))
+        self.moved_robots.append((self.tick_no, robot, cell))
         return True
 
     def finish_move(self, robot: str) -> bool:
@@ -218,26 +218,103 @@ class LiveEngine(Engine):
         self._landed.add(robot)
         return True
 
-    def cancel_move(self, robot: str) -> bool:
-        """A real robot is back in the cell its move started from.
+    # --- robots the plan can't count on ----------------------------------------------------
 
-        Always safe: until a move is finished nobody else may enter the cell it leaves.
-        The plan can't go on from there, so robots finish their moves and plan again.
+    def leave(self, robot: str, cells: Sequence[Cell]) -> bool:
+        """Take a robot out of the plan, for example because it doesn't answer, or isn't where
+        it should be. `cells` is where it is or may still get to: blocked for the others until
+        it is back. Call it again to update the cells of a robot that is out.
+
+        Safe at any time, also in the middle of its move. The others' plan stays in force
+        where it avoids those cells: whatever else the robot was going to pass, it won't.
         """
-        if robot not in self.moving:
+        cells = {tuple(c) for c in cells if self._inside(c)}
+        if robot in self.out:
+            if self.out[robot]["cells"] == cells:
+                return True
+            self._event("leave", robot=robot, cells=sorted(list(c) for c in cells))
+            self.out[robot]["cells"] = cells
+        elif robot in self.pos:
+            self._event("leave", robot=robot, cells=sorted(list(c) for c in cells))
+            self.out[robot] = {"goal": self.goals.pop(robot), "speed": self.speeds.pop(robot), "cells": cells}
+            for d in (self.pos, self.progress, self.moving, self.stall, self.temp_goals, self._temp_map_version,
+                      self._waited, self._deferred):
+                d.pop(robot, None)
+            self._landed.discard(robot)
+            if self.plan_paths is not None:
+                del self.plan_paths[robot]
+                self.deps = {(r, k): {j: n for j, n in need.items() if j != robot}
+                             for (r, k), need in self.deps.items() if r != robot}
+            self._robots_changed()
+        else:
             return False
-        self._event("cancel_move", robot=robot)
-        del self.moving[robot]
-        self._landed.discard(robot)
-        self._move_now(robot, self.pos[robot], back=True)
+        self._reserve()
         return True
+
+    def join(self, robot: str, cell: Cell) -> bool:
+        """Put a robot that is out back into the plan, standing in `cell`."""
+        cell = tuple(cell)
+        others = set().union(*(o["cells"] for r, o in self.out.items() if r != robot))
+        if robot not in self.out or not self._inside(cell) or cell in (self.walls | self.dynamic | self.passing | others) \
+                or any(cell in c for c in self._cells_in_use().values()):
+            return False
+        self._event("join", robot=robot, cell=list(cell))
+        o = self.out.pop(robot)
+        self.pos[robot], self.goals[robot], self.speeds[robot], self.progress[robot] = cell, o["goal"], o["speed"], 0
+        self._robots_changed()
+        if self.plan_paths is not None:
+            if any(cell in p[self._committed(r):] for r, p in self.plan_paths.items()):
+                self.plan_paths, self.deps = None, {}                # a plan from before it left leads through here:
+                self._drain = bool(self.moving)                      # finish what is under way, then plan anew
+            else:
+                self.plan_paths[robot] = [cell]
+        self._reserve()
+        return True
+
+    def add_absent(self, robot: str, goal: Cell, speed: int) -> None:
+        """A robot that hasn't been seen yet. `join()` it once it has."""
+        if robot in self.pos or robot in self.out:
+            raise ValueError(f"{robot} is here already")
+        self._event("absent", robot=robot, goal=list(goal), speed=speed)
+        self.out[robot] = {"goal": tuple(goal), "speed": max(1, int(speed)), "cells": set()}
+
+    def _robots_changed(self) -> None:
+        """Whatever is being planned is for another set of robots."""
+        self._cut = self._pending = self.limit = self._failed_key = None
+        self._replan = self._try_improve = self._drain = False
+        self._dirty = True
+
+    def _reblock(self) -> None:
+        super()._reblock()
+        if self.out:
+            here = {c for cells in self._cells_in_use().values() for c in cells}
+            self.blocked |= set().union(*(o["cells"] for o in self.out.values())) - here
+
+    def _reserve(self) -> None:
+        """Bring the blocked cells up to date with the robots that are out."""
+        before = self.blocked
+        self._reblock()
+        if self.blocked != before:
+            self._map_changed()
+            self._try_improve = self._try_improve or bool(before - self.blocked)
+
+    def halt(self, robots: Sequence[str]) -> None:
+        """These robots start no move until told otherwise (each call replaces the last)."""
+        new = set(robots)
+        if new != self.halted:
+            self.halted = new
+            self._event("halt", robots=sorted(new))
 
     @property
     def arrived(self) -> bool:
-        return not self.moving and all(self.pos[r] == self.goals[r] for r in self.pos)
+        return not self.moving and not self.out and all(self.pos[r] == self.goals[r] for r in self.pos)
 
     def occupied(self) -> Dict[str, Set[Cell]]:
-        """The cells each robot occupies: its cell, plus its target while moving."""
+        """The cells each robot occupies: its cell, plus its target while moving; for a robot
+        that is out, the cells reserved for it."""
+        return {**self._cells_in_use(), **{r: set(o["cells"]) for r, o in self.out.items()}}
+
+    def _cells_in_use(self) -> Dict[str, Set[Cell]]:
         return {r: {self.pos[r]} | ({self.moving[r][2]} if r in self.moving else set()) for r in self.pos}
 
     # --- the step ---------------------------------------------------------------------
@@ -265,6 +342,8 @@ class LiveEngine(Engine):
         self._cut_mode = mode
 
     def tick(self) -> StepReport:
+        if self.out:
+            self._reserve()                                          # a cell may have come free under a reservation
         goals = self.effective_goals()
         status, message, replanned, _ = self._plan_phase(goals)
         if self._between is not None:                              # service() ran since the last tick
@@ -298,7 +377,14 @@ class LiveEngine(Engine):
     def _plan_phase(self, goals) -> Tuple[str, str, bool, bool]:
         """Map changes, planner jobs and results. Returns (status, message, replanned, acted)."""
         status, message, replanned, acted = "following", "", False, False
+        if not self.pos:
+            return status, message, replanned, acted
 
+        if self._cut is not None and self._pending is None and (self._cut.blocked != self.blocked or self._cut.goals != goals):
+            # What we were trying to plan for is no longer true. Without this, robots that had no
+            # solution would go on trying the old map after the obstacle has gone.
+            self._cut = self.limit = self._failed_key = None
+            self._replan, self._dirty = False, True
         if self._dirty:
             self._dirty = False
             acted = True
@@ -648,6 +734,9 @@ class LiveEngine(Engine):
         if cut is None:                                            # superseded while planning
             return False, "planning", ""
         if r.status != "solved":
+            if cut.improving:
+                self._cut, self.limit, self._try_improve = None, None, r.status == "timeout"
+                return False, "kept", ""
             if cut.avoid:                                          # no plan fits the forecast: treat the obstacle
                 self._reactive_until = self.tick_no + REACTIVE_TICKS   # as blocked cells for a while
                 self._use_obstacles()
@@ -655,9 +744,6 @@ class LiveEngine(Engine):
                 if self.plan_paths is not None:
                     self._invalidate()
                 return False, "planning", "no plan fits the forecast: planning around where the obstacle is now"
-            if cut.improving:
-                self._cut, self.limit, self._try_improve = None, None, r.status == "timeout"
-                return False, "kept", ""
             return False, ("planning" if r.status == "timeout" else "no plan"), r.message or r.status
         own = plan_problems(r.paths, cut.config, cut.goals, self.rows, self.cols, set(cut.blocked))
         if own:
@@ -728,8 +814,8 @@ class LiveEngine(Engine):
         cells = {c: r for r, occ in self.occupied().items() for c in occ}
         started, held, waiting = [], [], []
         for r in sorted(self.pos):
-            stalled = self.stall.get(r, 0) > 0
-            if stalled:
+            stalled = self.stall.get(r, 0) > 0 or r in self.halted
+            if self.stall.get(r, 0) > 0:
                 self.stall[r] -= 1
                 if self.stall[r] <= 0:
                     del self.stall[r]
@@ -772,7 +858,7 @@ class LiveEngine(Engine):
             started.append(r)
 
         if started or arrived_now or self.moving or self.limit is not None or self._pending or self.stall \
-                or self.plan_paths is None or self.arrived or self.forecast:
+                or self.plan_paths is None or self.arrived or self.forecast or self.halted:
             self._still = 0
         else:
             self._still += 1

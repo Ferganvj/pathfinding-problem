@@ -34,7 +34,7 @@ def test_lacam_plans_are_valid(rows, cols, density, n, seed):
     grid, agents = random_instance(rows, cols, density, n, seed)
     r = solve_lacam(grid, agents, 2)
     if r.status == "timeout":
-        pytest.skip("timed out: a known hard pattern for LaCAM, see README")
+        pytest.skip("timed out: a known hard pattern for LaCAM, see docs/planning.md")
     assert_valid(r, grid, agents)
     assert r.planner == "LaCAM"
 

@@ -10,8 +10,14 @@ would make it surer of its mistakes. Accepted evidence, strongest first:
 - `renderer`: on the virtual table, the renderer knows.
 - `empty`: a person just confirmed the table is empty by taking a new reference.
 - `swept`: a real robot was standing here a moment ago and has moved on, so what
-  is visible now is table top, shadows included.
+  is visible now is table top, shadows included. Only where nothing moves and the
+  empty-table check (learn/anomaly.py) agrees: a hand may have pushed the robot.
 - `colour`: the colour is far from the table's. Shadows don't do that; objects do.
+Without a renderer this evidence is thin: it says little about grey or pale objects,
+and nothing would notice a model that clears those. So with a real camera a new model
+isn't switched on without a person's OK (learn/improve.py).
+
+A scene that hasn't changed since the last saved case isn't saved again.
 Tiles without evidence stay unlabelled and are ignored in training.
 """
 from __future__ import annotations
@@ -39,6 +45,11 @@ class Collector:
         self.gap_s, self.random_every_s, self.keep = gap_s, random_every_s, keep
         self.run_id = int(time.time()) % 10 ** 9
         self.saved = 0                                     # labelled cases saved in this run
+        self.broken = ""                                   # why saving has stopped, if it has
+        self._tally = self.root / "saved_ever.txt"         # thinning removes files, never from this count
+        self.ever = max(int(self._tally.read_text() or 0) if self._tally.exists() else 0, len(self.files()))
+        self._rng = np.random.default_rng(seed)
+        self._last_look: Optional[np.ndarray] = None
         self._last = self._last_random = -1e9
         self._robots: deque = deque()                      # (time, positions of real robots)
         self._n = 0
@@ -64,11 +75,12 @@ class Collector:
         still = np.repeat(np.repeat(per.last_obs != MOVING, TILES_PER_CELL, 0), TILES_PER_CELL, 1)
         mm = s.cell_mm / TILES_PER_CELL
         ys, xs = np.mgrid[:f.shape[0], :f.shape[1]] * mm + mm / 2
+        plain = np.repeat(np.repeat(~per.last_occupied | per.last_normal, TILES_PER_CELL, 0), TILES_PER_CELL, 1)
         sources = []
         for t, places in self._robots:
             if 0.3 <= snap.t - t:
                 for x, y in places:
-                    under = (np.hypot(xs - x, ys - y) < 0.7 * s.robot_radius_mm) & ~covered & still
+                    under = (np.hypot(xs - x, ys - y) < 0.7 * s.robot_radius_mm) & ~covered & still & plain
                     if under.any():
                         tiles[under] = 0
                         sources.append("swept")
@@ -93,9 +105,16 @@ class Collector:
         if ev is None or snap.t - self._last < self.gap_s:
             return ev
         why = self._why(per, snap)
-        if why:
+        look = per.last_features[..., [_LIGHT, _COLOUR, _MATCH]]
+        if why and (self._last_look is None or self._differs(look)):
+            self._last_look = look.copy()
             self._save(per, ev, why, snap.t)
         return ev
+
+    def _differs(self, look: np.ndarray) -> bool:
+        """Has the scene changed since the last case? A hundred copies of one picture teach nothing."""
+        d = np.abs(look - self._last_look)
+        return bool(((d[..., 0] > 0.08) | (d[..., 1] > 0.6)).mean() > 0.01)
 
     def _why(self, per, snap) -> str:
         sc, m = per.last_scores, per.model
@@ -136,9 +155,11 @@ class Collector:
 
     def _save(self, per, ev, why: str, t: float) -> None:
         self._last = t
+        if self.broken:
+            return
         self._n += 1
-        # frames within 20 s of each other look alike: they count as one session, for fair splits
-        session = self.run_id * 1000 + int(t // 20) % 1000
+        # Frames close in time look alike: a minute counts as one session, for fair splits.
+        session = self.run_id * 1000 + int(t // 60) % 1000
         name = f"{self.run_id:09d}-{self._n:05d}.npz"
         tmp = self.root / (name + ".tmp")
         with open(tmp, "wb") as fh:
@@ -147,10 +168,11 @@ class Collector:
                                 normal=per.last_normal, source=ev["source"], why=why)
         tmp.rename(self.root / name)
         self.saved += 1
+        self.ever += 1
+        self._tally.write_text(str(self.ever))
         old = self.files()
-        if len(old) > self.keep:                           # thin out evenly rather than forgetting the oldest
-            for p in old[:-self.keep // 4:4][:len(old) - self.keep]:
-                p.unlink()
+        while len(old) > self.keep:                        # one at random from the older three quarters, so that
+            old.pop(int(self._rng.integers(max(1, 3 * len(old) // 4)))).unlink(missing_ok=True)    # all times stay represented
 
     def files(self) -> List[Path]:
         return sorted(self.root.glob("*.npz"))

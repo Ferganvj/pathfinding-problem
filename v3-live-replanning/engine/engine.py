@@ -96,7 +96,7 @@ class Engine:
                                    and tuple(c) not in self.pos.values()))
         if added:
             self.walls |= set(added)
-            self.blocked = self.walls | self.dynamic
+            self._reblock()
             self._map_changed()
             self._event("add_walls", cells=[list(c) for c in added])
         return added
@@ -105,7 +105,7 @@ class Engine:
         removed = list(dict.fromkeys(tuple(c) for c in cells if tuple(c) in self.walls))
         if removed:
             self.walls -= set(removed)
-            self.blocked = self.walls | self.dynamic
+            self._reblock()
             self._map_changed()
             self._try_improve = True
             self._event("remove_walls", cells=[list(c) for c in removed])
@@ -122,12 +122,15 @@ class Engine:
             self._event("obstacles", cells=sorted([list(c) for c in new]))
         return new
 
+    def _reblock(self) -> None:
+        self.blocked = self.walls | self.dynamic
+
     def _set_dynamic(self, new: Set[Cell]) -> bool:
         if new == self.dynamic:
             return False
         freed = bool(self.dynamic - new)
         self.dynamic = new
-        self.blocked = self.walls | self.dynamic
+        self._reblock()
         self._map_changed()
         if freed:
             self._try_improve = True
@@ -464,8 +467,16 @@ class Engine:
                     eng.move_robot(e["robot"], tup(e["cell"]))
                 elif e["kind"] == "external":
                     eng.external = set(e["robots"])
-                elif e["kind"] in ("finish_move", "cancel_move"):
-                    getattr(eng, e["kind"])(e["robot"])
+                elif e["kind"] == "finish_move":
+                    eng.finish_move(e["robot"])
+                elif e["kind"] == "leave":
+                    eng.leave(e["robot"], [tup(c) for c in e["cells"]])
+                elif e["kind"] == "join":
+                    eng.join(e["robot"], tup(e["cell"]))
+                elif e["kind"] == "absent":
+                    eng.add_absent(e["robot"], tup(e["goal"]), e["speed"])
+                elif e["kind"] == "halt":
+                    eng.halt(e["robots"])
                 elif e["kind"] == "service":
                     eng.service()
                 elif e["kind"] == "cut_mode":

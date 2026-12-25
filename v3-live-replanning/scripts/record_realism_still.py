@@ -65,7 +65,7 @@ def main():
         view = LiveView(spec, cam, [], k=K)
         surf = pygame.Surface((W * K, H * K))
         no_robots = SimpleNamespace(walls=set(), dynamic=set(), goals={}, moving={}, plan_paths={}, pos={},
-                                    progress={}, speeds={}, stall={})       # the map panel is cropped off
+                                    progress={}, speeds={}, stall={}, tick_no=0)       # the map panel is cropped off
         view.draw(surf, frames[args.frame], snap, no_robots, per.tracker.pose, title=name,
                   status=f"{false} of {empty} empty cells blocked",
                   caption="Rendered camera, drifting light from one side")

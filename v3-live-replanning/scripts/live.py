@@ -20,6 +20,7 @@ Keys
   7 8 9 0      perception options: local lighting, robot shadows, new edges, marker retry
   M            the learned floor model on or off
   Middle click on a map cell: "the map is wrong here" (a training case)
+  U            use the new model that is waiting (with a real camera it asks first)
 Virtual table only (mouse on the camera view)
   Left click   put a box down          Right click   take a box away
   Hold H       a hand follows the mouse
@@ -88,7 +89,7 @@ def main(argv=None):
     else:
         if not args.camera:
             ap.error("--camera camera.json is needed with a real camera (see scripts/calibrate.py), or use --virtual")
-        from sources.camera import CameraSource
+        from sources.camera import CameraSource, without_password
         spec = TableSpec.load(args.table) if args.table else TableSpec()
         cam = CameraModel.load(args.camera)
         source = CameraSource(args.device, width=cam.size[0], height=cam.size[1])
@@ -140,6 +141,8 @@ def main(argv=None):
                         app.set_eager(not app.settings.eager)
                     elif ev.key == pygame.K_f:
                         app.set_predict(not app.settings.predict)
+                    elif ev.key == pygame.K_u and app.improver is not None:
+                        app.improver.approve()
                     elif ev.key in perception_keys:
                         app.toggle_perception(perception_keys[ev.key])
                     elif args.virtual and ev.key in effect_keys:
@@ -197,7 +200,7 @@ def main(argv=None):
                 helpers += " · click/right-click: box · H hand · C cover · L light · 1–6 realism · O colour"
             opts = ", ".join(o.replace("robot_", "").replace("marker_", "") for o in app.perception_options()) or "none"
             caption = (f"Virtual table · realism: {', '.join(source.realism.active()) or 'off'} · boxes: "
-                       f"{source.box_colour}" if args.virtual else f"Camera {args.device}") + f" · perception: {opts}"
+                       f"{source.box_colour}" if args.virtual else f"Camera {without_password(args.device)}") + f" · perception: {opts}"
             learning = [f"Learning: {app.improver.state}"] if app.improver is not None else []
             view.draw(screen, app.frame.image if app.frame is not None else None, snap, app.engine,
                       app.perception.tracker.pose, status=status, info=info,

@@ -1,17 +1,19 @@
 """May a new model replace the live one?
 
 Both are scored on the same labelled frames, from sessions neither has been trained
-or tuned on; every cycle renders fresh ones, so repeated tries can't wear the test
-out. Differences are paired by session, and their uncertainty comes from resampling
-sessions. All of these must hold:
+or tuned on; every cycle renders fresh ones. Differences are paired by session, and
+their uncertainty comes from resampling sessions. All of these must hold:
 
 1. No slice misses more obstacles: not significantly, and not by more than
-   `SLICE_SLACK` even if that could be chance.
+   `SLICE_SLACK` even if that could be chance (a few cells in a slice this small).
 2. Over everything, misses don't go up by more than `MISS_SLACK`, nor false blocks
    by more than `FALSE_SLACK`.
-3. It is better at something: misses or false blocks go down significantly overall
-   or on the cases collected live.
-4. The scripted sessions are flawless: no obstacle reported free, no robot without a
+3. It is better at something, significantly and by at least `GAIN` of what there was:
+   misses or false blocks overall, or on cases collected live if those come from at
+   least `LIVE_SESSIONS` stretches of time.
+4. It doesn't miss more than the model that shipped with the code either, so that many
+   small steps can't add up to a large one.
+5. The scripted sessions are flawless: no obstacle reported free, no robot without a
    marker on a free cell (`regression`).
 """
 from __future__ import annotations
@@ -25,8 +27,9 @@ import numpy as np
 from .data import Frames
 from .evaluate import blocked_cells, per_session
 
-SLICE_SLACK, MISS_SLACK, FALSE_SLACK = 0.005, 0.001, 0.003
-REGRESSION = (("none", "table-like"), ("phone", "cardboard"), ("harsh", "grey"))
+SLICE_SLACK, MISS_SLACK, FALSE_SLACK = 0.005, 0.0005, 0.003
+GAIN, LIVE_SESSIONS = 0.03, 10
+REGRESSION = (("none", "table-like"), ("phone", "cardboard"), ("harsh", "grey"), ("indoor", "beside"))
 
 
 @dataclass
@@ -48,8 +51,9 @@ def _paired(new: np.ndarray, old: np.ndarray, a: int, b: int, rng, rounds: int =
     return float(diff(np.arange(n))), float(lo), float(hi)
 
 
-def compare(new, old, frames: Frames, regression: Optional[Callable] = None, seed: int = 0) -> Verdict:
-    """`new` against `old` (a FloorModel, or None for the classical pipeline alone)."""
+def compare(new, old, frames: Frames, regression: Optional[Callable] = None, seed: int = 0, first=None) -> Verdict:
+    """`new` against `old` (a FloorModel, or None for the classical pipeline alone), and
+    against `first`, the model that shipped with the code, if given."""
     rng = np.random.default_rng(seed)
     bn, bo = blocked_cells(new, frames), blocked_cells(old, frames)
     slices, bad, better = {}, [], []
@@ -70,11 +74,16 @@ def compare(new, old, frames: Frames, regression: Optional[Callable] = None, see
                 bad.append(f"blocks more empty cells ({100 * false:+.2f} points)")
         elif miss_lo > 0 or miss > SLICE_SLACK:
             bad.append(f"misses more on '{kind}' ({100 * miss:+.2f} points)")
-        if kind in ("all", "live"):
-            if miss_hi < 0:
+        if kind == "all" or kind == "live" and len(cn) >= LIVE_SESSIONS:
+            if miss_hi < 0 and -miss >= GAIN * slices[kind]["missed_old"]:
                 better.append(f"misses fewer on '{kind}' ({100 * miss:+.2f} points)")
-            if false_hi < 0:
+            if false_hi < 0 and -false >= GAIN * slices[kind]["false_old"]:
                 better.append(f"fewer false blocks on '{kind}' ({100 * false:+.2f} points)")
+    if first is not None:
+        blocked = blocked_cells(first, frames)
+        more = ((frames.occupied & ~bn).sum() - (frames.occupied & ~blocked).sum()) / max(frames.occupied.sum(), 1)
+        if more > MISS_SLACK:
+            bad.append(f"misses more than the model we started with ({100 * more:+.2f} points)")
     if not bad and not better:
         bad.append("no better than the live model")
     if not bad and regression is not None:
@@ -89,6 +98,10 @@ def _session_job(job):
     from perception.pipeline import DetectParams, Perception
     from perception.scenario import score_session, table_session
     from perception.synth import Realism, Renderer, default_rig
+    if colours == "beside":
+        from perception.scenario import beside_session
+        free = beside_session(model, effect)
+        return [f"a box beside a robot reported free ({free} frames)"] if free else []
     rig, truth = default_rig(), table_session(colours)
     rend = Renderer(*rig, seed=3, realism=Realism.preset("off" if effect == "none" else effect))
     frames = [rend.render(t.scene) for t in truth]

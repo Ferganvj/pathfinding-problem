@@ -23,7 +23,7 @@ There are three versions, each building on the one before:
 - **Planning in time.** CBS finds the shortest plans, and LaCAM finds a valid one within milliseconds when CBS would take too long.
 - **Moving safely.** Robots run at their own speeds and keep only the plan's *order*, so running late never causes a collision. The planner works in a separate process.
 - **Seeing.** A camera pipeline turns a picture of a tabletop into the map, using printed markers and a photo of the empty table.
-- **Learning.** A small neural network tells shadows from objects. It collects its own hard cases, retrains in the background, and goes live only if it passes a test on every kind of scene.
+- **Learning.** A small neural network helps tell shadows from objects. It collects its own hard cases and retrains in the background, and a new version is used only if it passes a test on every kind of scene.
 - **Driving robots.** Signed messages over a lossy radio, and a safe stop for every failure tested.
 
 **What is real and what isn't:** the planning, the engine and the simulator are complete. The camera, learning and robot parts are tested on rendered frames and simulated robots, not yet on a real camera or real robots. The [v3 README](v3-live-replanning/) has the measurements, the tests and the known limits.

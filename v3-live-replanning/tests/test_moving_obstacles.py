@@ -390,3 +390,22 @@ def test_prediction_can_be_switched_in_both_apps():
     assert not live.sync.predict and "predict" not in live.modes
     live.set_predict(True)
     assert live.sync.predict and "predict" in live.modes
+
+
+def test_a_failed_improvement_never_costs_the_plan():
+    """With a forecast around, a planner that ran out of time used to make a robot drop its valid plan."""
+    solved = []
+
+    def once(grid, agents, lacam):                           # finds the first plan, and nothing after that
+        if solved:
+            return PlanResult(status="timeout"), None
+        solved.append(1)
+        return PLANNER(grid, agents, lacam)
+    walls = {(5, y) for y in range(4)}
+    eng = LiveEngine(6, 12, walls, {"A": (0, 0)}, {"A": (11, 0)}, planner=once, horizon=1)
+    for t in range(200):
+        eng.set_obstacles([], [(0, 5)], [((0, 5), 0, 20), ((1, 5), 5, 25)])          # somebody far from its route
+        if t == 4:
+            eng.remove_walls([(5, 0)])                        # a shorter way opens, but nobody finds it in time
+        safe_tick(eng)
+    assert eng.arrived and eng.plan_version == 1

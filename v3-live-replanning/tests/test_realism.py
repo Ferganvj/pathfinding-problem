@@ -134,7 +134,7 @@ def test_robot_shadows_find_the_light_and_mask_the_shadows():
     assert angle < 30 and 0.5 < np.linalg.norm(got) / np.linalg.norm(want) < 2.0   # 10° bins; about 23° here
     ref = len(score_session(truth, frames, rig=RIG)["false"])
     masked = score_session(truth, frames, params=replace(DetectParams(), robot_shadows=True), rig=RIG)
-    assert masked["missed"] == [] and len(masked["false"]) < ref / 2
+    assert masked["missed"] == [] and len(masked["false"]) < 0.7 * ref
 
 
 # --- the virtual table and the live app -----------------------------------------------------

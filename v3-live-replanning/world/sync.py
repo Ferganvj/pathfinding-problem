@@ -15,7 +15,8 @@
 - Real robots the camera sees, but the engine doesn't plan for, are obstacles too
   (`robots_as_obstacles`; in M5 the engine's robots are virtual).
 - A robot whose own cell, or the cell it is moving into, turns BLOCKED or UNKNOWN
-  is stopped: it doesn't start another move while that lasts.
+  is stopped: it doesn't start another move until a later snapshot lifts that,
+  however long the next one takes to come.
 - An unhealthy snapshot, or none for `stale_s` seconds, stops every robot. The map
   is left as it was: nothing new can be trusted, and robots aren't moving anyway.
 """
@@ -63,13 +64,9 @@ class MapSync:
         self._trail: Dict[Cell, float] = {}             # when a moving thing was last in a cell
 
     def _stop(self, robots) -> List[str]:
-        out = []
-        for r in robots:
-            if self.engine.stall.get(r, 0) <= 0:        # one tick at a time, so stops don't pile up
-                self.engine.delay(r, 1)
-            out.append(r)
-        if out:
-            self.stops += 1
+        out = list(robots)
+        self.engine.halt(out)
+        self.stops += bool(out)
         return out
 
     def apply(self, snap: Snapshot, now: Optional[float] = None) -> SyncReport:
