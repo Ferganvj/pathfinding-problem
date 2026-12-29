@@ -22,7 +22,7 @@ def main() -> int:
     ap.add_argument("--window", action="store_true", help="show the walk at its own speed (Esc closes)")
     ap.add_argument("--cell", type=float, default=0.25, help="size of a planner cell, metres")
     ap.add_argument("--robot-height", type=float, default=0.30, help="metres; robots drive under anything higher")
-    ap.add_argument("--size", type=float, default=16.0, help="largest map, metres, centred on the start")
+    ap.add_argument("--outdoors", action="store_true", help="for a street: the ground may slope, and a kerb is a drop")
     ap.add_argument("--robots", type=int, default=4)
     ap.add_argument("--fps", type=float, default=10.0, help="depth pictures used per second")
     args = ap.parse_args()
@@ -30,12 +30,14 @@ def main() -> int:
         ap.error("give a recording folder, or --rendered")
 
     from mapping.app import RoomApp, RoomSettings, save_plan
-    from mapping.mapper import MapperParams, RoomMapper
+    import numpy as np
+    from mapping.mapper import MapperParams, RoomMapper, around, outdoors
     from mapping.walk import StrayWalk
 
     if args.rendered:
         from mapping.room import RoomWalk, flat
         walk = RoomWalk(flat(), fps=args.fps, colour=args.window)
+        positions = np.array([walk.told_pose(i)[1] for i in range(len(walk))])
     else:
         try:
             walk = StrayWalk(args.recording)
@@ -45,9 +47,11 @@ def main() -> int:
         times = [float(r["timestamp"]) for r in walk.rows]
         rate = (len(times) - 1) / max(1e-6, times[-1] - times[0])
         walk.every = max(1, round(rate / args.fps))
+        positions = np.array([[float(r[k]) for k in ("x", "y", "z")] for r in walk.rows])
         print(f"{len(times)} pictures at {rate:.0f} a second; using every {walk.every}")
 
-    mapper = RoomMapper(MapperParams(cell=args.cell, robot_height=args.robot_height, size=args.size))
+    kind = outdoors if args.outdoors else MapperParams
+    mapper = RoomMapper(kind(cell=args.cell, robot_height=args.robot_height), around(positions))
     app = RoomApp(mapper, RoomSettings(robots=args.robots))
     if args.window:
         os.environ.setdefault("PYGAME_HIDE_SUPPORT_PROMPT", "1")
@@ -82,8 +86,6 @@ def main() -> int:
           f"Robots reached {app.arrivals} goals.")
     if mapper.jumps:
         print(f"The phone lost its place {mapper.jumps} time(s); what was mapped after that may not line up.")
-    if mapper.cut_off:
-        print(f"The room goes on beyond the map's edge. Use a larger one, for example --size {args.size * 1.5:g}.")
     if args.save:
         cols, rows = save_plan(mapper, args.save)
         print(f"Saved {args.save}. Drive in it with:\n"

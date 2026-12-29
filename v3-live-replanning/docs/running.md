@@ -76,6 +76,6 @@ python scripts/map_room.py --rendered --window   # map a rendered flat while wal
 python scripts/map_room.py recordings/NAME --window --save recordings/room.png    # the same from an iPhone recording
 ```
 
-Options: `--cell` and `--robot-height` in metres, `--size` for the largest map, `--robots`. See [Mapping a room](mapping.md).
+Options: `--cell` and `--robot-height` in metres, `--outdoors` for a street, `--robots`. `augment.py recordings/NAME` draws the robots into the recording's video. See [Mapping a room](mapping.md).
 
 `measure_mapping.py`, `measure_crossings.py`, `measure_hand.py`, `measure_reroute.py` and `realism_report.py` in `scripts/` reproduce the tables in these documents.

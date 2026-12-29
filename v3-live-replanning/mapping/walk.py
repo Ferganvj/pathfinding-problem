@@ -31,6 +31,8 @@ class WalkFrame:
     R: np.ndarray                        # 3 × 3, camera axes → world axes
     p: np.ndarray                        # camera position in the world, metres
     image: Optional[np.ndarray] = None   # colour picture, only for showing
+    picture: Optional[np.ndarray] = None # the video's picture, RGB, the way round the depth picture is
+    real: bool = False                   # from a recording rather than the renderer
 
 
 def quaternion_to_matrix(q) -> np.ndarray:
@@ -102,9 +104,30 @@ class StrayWalk:
     def __len__(self) -> int:
         return (len(self.rows) + self.every - 1) // self.every
 
-    def frames(self) -> Iterator[WalkFrame]:
-        """Frames whose depth picture is missing or damaged are skipped."""
+    def _pictures(self) -> Iterator[Optional[np.ndarray]]:
+        """The video's pictures in order: the app writes one for each line of odometry.csv."""
+        cap = cv2.VideoCapture(str(self.folder / "rgb.mp4"))
+        cap.set(cv2.CAP_PROP_ORIENTATION_AUTO, 0)
+        try:
+            for i in range(len(self.rows)):
+                if not cap.grab():
+                    return
+                if i % self.every == 0:
+                    ok, img = cap.retrieve()
+                    yield cv2.cvtColor(img, cv2.COLOR_BGR2RGB) if ok else None
+        finally:
+            cap.release()
+
+    def frames(self, video: bool = False) -> Iterator[WalkFrame]:
+        """Frames whose depth picture is missing or damaged are skipped.
+
+        With `video`, each frame carries its colour picture.
+        """
+        if video and not (self.folder / "rgb.mp4").exists():
+            raise FileNotFoundError(f"{self.folder} has no rgb.mp4, so there is no video to draw on")
+        pictures = self._pictures() if video else None
         for r in self.rows[::self.every]:
+            picture = next(pictures, None) if video else None
             name = f"{int(r['frame']):06d}.png"
             depth = cv2.imread(str(self.folder / "depth" / name), cv2.IMREAD_UNCHANGED)
             if depth is None or depth.ndim != 2:
@@ -118,7 +141,7 @@ class StrayWalk:
             yield WalkFrame(t=float(r["timestamp"]), depth=depth.astype(np.float32) / 1000.0, confidence=conf,
                             K=np.array([[fx * sx, 0, cx * sx], [0, fy * sy, cy * sy], [0, 0, 1.0]]),
                             R=quaternion_to_matrix([float(r[k]) for k in ("qx", "qy", "qz", "qw")]),
-                            p=np.array([float(r[k]) for k in ("x", "y", "z")]))
+                            p=np.array([float(r[k]) for k in ("x", "y", "z")]), picture=picture, real=True)
 
 
 def write_stray(folder, frames: Iterable[WalkFrame], image_size: Tuple[int, int] = (1920, 1440)) -> int:

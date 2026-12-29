@@ -59,8 +59,32 @@ class Room:
     blocks: List[Block] = field(default_factory=list)
     height: float = 2.5
     person: Optional[Callable[[float], Optional[Tuple[float, float]]]] = None   # time -> where, or None
+    outdoors: bool = False                   # no walls or ceiling, and paving instead of planks
+    kerb: Optional[Tuple[float, float]] = None     # beyond this x, the ground is this much lower
+
+    @property
+    def sky(self) -> Tuple[int, int, int]:
+        return (196, 212, 226) if self.outdoors else (232, 232, 230)
+
+    def ground(self, x: np.ndarray, z: np.ndarray) -> np.ndarray:
+        """The colour of the floor: planks, or paving slabs."""
+        long, wide, col = (0.60, 0.40, (164, 162, 158)) if self.outdoors else (1.10, 0.14, (188, 156, 118))
+        row = np.floor(z / wide)
+        a = x / long + 0.37 * row
+        tint = np.sin(row * 12.9898 + np.floor(a) * 78.233) * 43758.5453
+        tint = 0.93 + 0.14 * (tint - np.floor(tint))
+        near = np.minimum(np.abs(z / wide - np.round(z / wide)) * wide, np.abs(a - np.round(a)) * long)
+        tint = tint * np.clip(0.72 + near / 0.012 * 0.28, 0.72, 1.0)
+        out = np.array(col, np.float32) * tint[:, None]
+        if self.kerb is not None:
+            road = x > self.kerb[0]
+            out[road] = np.array((96, 98, 102), np.float32) * (0.95 + 0.1 * np.modf(np.abs(tint[road]) * 9)[0][:, None])
+        return out
 
     def __post_init__(self):
+        if self.outdoors:
+            self.walls = []
+            return
         w, d, h, t = self.width, self.depth, self.height, 0.12
         grey = (205, 203, 198)
         self.walls = [Block(w / 2, -t / 2, w + 2 * t, t, 0, h, 0, grey, "wall"),
@@ -101,11 +125,29 @@ def flat() -> Room:
     return Room(8.0, 6.0, blocks)
 
 
+STREET_WALK = ((1.4, 1.0), (1.5, 6.0), (1.2, 10.0), (1.6, 16.0), (1.4, 21.0))
+
+
+def street() -> Room:
+    """24 m of pavement, 2.8 m wide, between a house front and the road, whose surface is 12 cm lower."""
+    brick, metal, bin_ = (164, 116, 96), (92, 98, 104), (70, 92, 78)
+    blocks = [Block(-0.15, 12, 0.3, 26, 0, 5.0, 0, brick, "house"),
+              Block(2.3, 4.0, 0.14, 0.14, 0, 4.0, 0, metal, "lamp post"),
+              Block(0.45, 7.5, 0.6, 0.7, 0, 1.1, 0, bin_, "bin"),
+              Block(2.2, 11.5, 0.5, 1.5, 0, 0.45, 0, (150, 112, 78), "bench"),
+              Block(0.30, 14.2, 0.45, 0.45, 0, 0.5, 15, (150, 104, 80), "plant pot"),
+              Block(2.3, 18.0, 0.14, 0.14, 0, 4.0, 0, metal, "lamp post"),
+              Block(3.95, 6.0, 1.75, 4.2, -0.12, 1.45, 0, (96, 118, 146), "car"),
+              Block(3.95, 13.5, 1.75, 4.2, -0.12, 1.5, 0, (176, 178, 182), "car")]
+    return Room(2.8, 24.0, blocks, height=200.0, outdoors=True, kerb=(2.8, 0.12))
+
+
 @dataclass
 class Drift:
     scale: float = 1.0                       # distances come out this much longer
     turn_deg_per_m: float = 0.0              # the heading bends this much per metre walked
     rise_per_m: float = 0.0                  # the height creeps up
+    hill: float = 0.0                        # not an error: the whole place slopes this much along z
 
 
 def look(yaw_deg: float, pitch_deg: float, roll_deg: float = 90.0) -> np.ndarray:
@@ -176,7 +218,9 @@ class RoomWalk:
         z = R0p[2] + d.scale * float(np.sum(-s * steps[:, 0] + c * steps[:, 1]))
         c, s = math.cos(turn[-1]), math.sin(turn[-1])
         Ry = np.array([[c, 0, s], [0, 1, 0], [-s, 0, c]])
-        return Ry @ R, np.array([x, p[1] + d.rise_per_m * self.walked[i], z])
+        a = math.atan(d.hill)
+        tilt = np.array([[1, 0, 0], [0, math.cos(a), math.sin(a)], [0, -math.sin(a), math.cos(a)]])
+        return tilt @ Ry @ R, tilt @ np.array([x, p[1] + d.rise_per_m * self.walked[i], z])
 
     def frame(self, i: int) -> WalkFrame:
         t = i / self.fps
@@ -184,7 +228,7 @@ class RoomWalk:
         w, h = DEPTH_SIZE
         solid = self.room.solid(t)
         depth, which = cast(solid, p, self.rays @ R.T, self.room.height,
-                            [window(b, p, R, self.K, w, h) for b in solid])
+                            [window(b, p, R, self.K, w, h) for b in solid], self.room.kerb)
         image = self._paint(which, depth, t) if self.colour else None
         conf = np.full((h, w), 2, np.uint8)
         if self.noise > 0:
@@ -204,6 +248,38 @@ class RoomWalk:
     def frames(self) -> Iterator[WalkFrame]:
         for i in range(len(self)):
             yield self.frame(i)
+
+    def view(self, i: int, width: int = 960) -> np.ndarray:
+        """What the phone's video would show: larger, lit, and with a patterned floor. RGB."""
+        t = i / self.fps
+        R, p = self.true_pose(i)
+        k = width / DEPTH_SIZE[0]
+        w, h = width, int(DEPTH_SIZE[1] * k)
+        u, v = np.meshgrid((np.arange(w) + 0.5) / k, (np.arange(h) + 0.5) / k)
+        rays = np.stack([(u - self.K[0, 2]) / FOCAL, (v - self.K[1, 2]) / FOCAL, np.ones_like(u)], -1) @ R.T
+        solid = self.room.solid(t)
+        K = np.diag([k, k, 1.0]) @ self.K
+        far, which = cast(solid, p, rays, self.room.height, [window(b, p, R, K, w, h) for b in solid], self.room.kerb)
+        far = np.minimum(far, 60.0)
+        at = p + far[..., None] * rays
+        colours = np.array([(186, 160, 128), self.room.sky] + [b.colour for b in solid], np.float32)
+        img = colours[which + 2]
+        light = np.ones(which.shape, np.float32)
+        ground = which == -2
+        x, z = at[..., 0][ground], at[..., 2][ground]
+        img[ground] = self.room.ground(x, z)
+        for n, b in enumerate(solid):                        # which face was hit decides how light it is
+            on = which == n
+            if not on.any():
+                continue
+            c, s = math.cos(math.radians(b.turn)), math.sin(math.radians(b.turn))
+            q = at[on]
+            dx, dz = q[:, 0] - b.x, q[:, 2] - b.z
+            off = np.stack([np.abs(np.abs(c * dx + s * dz) - b.w / 2), np.abs(q[:, 1] - b.y1),
+                            np.abs(np.abs(-s * dx + c * dz) - b.d / 2)])
+            light[on] = np.array([0.80, 1.05, 0.92])[off.argmin(axis=0)] * (0.86 + 0.14 * np.clip(q[:, 1] / 0.4, 0, 1))
+        light *= np.clip(1.08 - 0.03 * far, 0.7, 1.05)
+        return np.clip(img * light[..., None], 0, 255).astype(np.uint8)
 
     def _paint(self, which: np.ndarray, depth: np.ndarray, t: float) -> np.ndarray:
         """A plain shaded picture, turned upright. Only for showing."""
@@ -238,7 +314,7 @@ def window(b: Block, p: np.ndarray, R: np.ndarray, K: np.ndarray, w: int, h: int
     return (slice(v0, v1), slice(u0, u1)) if u0 < u1 and v0 < v1 else None
 
 
-def cast(blocks: Sequence[Block], p: np.ndarray, rays: np.ndarray, ceiling: float, windows=None):
+def cast(blocks: Sequence[Block], p: np.ndarray, rays: np.ndarray, ceiling: float, windows=None, kerb=None):
     """Distance along each ray to the first thing hit, and what it was (-2 floor, -1 ceiling, else a block).
 
     `rays` is (H, W, 3) in world axes. `windows` limits each block to a part of the picture.
@@ -249,6 +325,9 @@ def cast(blocks: Sequence[Block], p: np.ndarray, rays: np.ndarray, ceiling: floa
         dy = rays[..., 1]
         best = np.where(dy < 0, -p[1] / dy, np.where(dy > 0, (ceiling - p[1]) / dy, np.float32(np.inf)))
         which = np.where(dy < 0, -2, -1)
+        if kerb is not None:                                 # seen from the high side only
+            lower = (dy < 0) & (p[0] + best * rays[..., 0] > kerb[0])
+            best = np.where(lower, (-np.float32(kerb[1]) - p[1]) / dy, best)
         for k, b in enumerate(blocks):
             part = windows[k] if windows is not None else (slice(None), slice(None))
             if part is None:

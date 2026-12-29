@@ -35,7 +35,9 @@ from .walk import WalkFrame
 class MapperParams:
     cell: float = 0.25                # metres; the planner's cells
     square: float = 0.05              # metres; the squares evidence is collected in
-    size: float = 16.0                # metres; the map is this wide and deep, centred on the start
+    size: float = 16.0                # metres; the map is this wide and deep, centred on the start, unless
+                                      # the mapper is told which area to cover
+    below: float = 2.0                # this many times the floor's tolerance below it is a drop
     robot_height: float = 0.30        # what is higher than this above the floor isn't in the way
     min_confidence: int = 1
     max_range: float = 4.0
@@ -47,20 +49,31 @@ class MapperParams:
     seen_share: float = 1.0           # share of a cell's squares where the floor must have been seen
     max_speed: float = 3.0            # m/s; faster than this is the phone losing its place
     stride: int = 2                   # use every second pixel
+    follow_slope: bool = False        # the floor may slope, as a street does; otherwise it is level
+    max_slope: float = 0.15           # 15 cm per metre
 
 
 class RoomMapper:
-    def __init__(self, params: Optional[MapperParams] = None):
+    def __init__(self, params: Optional[MapperParams] = None,
+                 area: Optional[Tuple[float, float, float, float]] = None):
+        """`area`: x0, z0, x1, z1 in metres, if it is known where the walk goes."""
         self.params = pr = params or MapperParams()
         self.per_cell = int(round(pr.cell / pr.square))
         if abs(self.per_cell * pr.square - pr.cell) > 1e-6:
             raise ValueError("a cell must be a whole number of squares")
         self.rows = self.cols = int(round(pr.size / pr.cell))
-        n = self.rows * self.per_cell
-        self.hit = np.zeros((n, n), np.int16)
-        self.floor_seen = np.zeros((n, n), bool)
         self.origin: Optional[np.ndarray] = None         # world x, z of the map's corner
-        self.floor: Optional[float] = None               # height of the floor in the world
+        if area is not None:
+            self.origin = np.array(area[:2], float)
+            self.cols = max(1, int(np.ceil((area[2] - area[0]) / pr.cell)))
+            self.rows = max(1, int(np.ceil((area[3] - area[1]) / pr.cell)))
+        squares = (self.rows * self.per_cell, self.cols * self.per_cell)
+        self.hit = np.zeros(squares, np.int16)
+        self.floor_seen = np.zeros(squares, bool)
+        self.floor: Optional[float] = None               # height of the floor in the world, below the phone
+        self.slope = np.zeros(2)                         # how much it rises per metre along x and z
+        self._slopes_seen = 0
+        self._at = np.zeros(2)                           # where below the phone is
         self.frame = 0
         self.cut_off = 0                                 # pictures that showed a lot beyond the map's edge
         self.jumps = 0                                   # times the phone lost its place
@@ -81,6 +94,38 @@ class RoomMapper:
         near = b[np.abs(b - (i + 0.5) * 0.02) < 0.05]
         if len(near) > 200:                              # this picture shows it, so measure it here
             self.floor = p_y - float(np.median(near))
+
+    def height_at(self, x, z):
+        """Height of the floor at a place, from its height and slope below the phone."""
+        return self.floor + self.slope[0] * (x - self._at[0]) + self.slope[1] * (z - self._at[1])
+
+    def _follow_slope(self, f: WalkFrame) -> None:
+        """Take the slope from which way the ground faces, averaged over many pictures.
+
+        Not from fitting a plane to its height: next to a kerb, that plane tilts until it
+        touches both the pavement and the road, and the road then counts as floor.
+        """
+        d, g = f.depth[::4, ::4], 4                          # far apart enough to see past the noise
+        ok = (d > 0.3) & (d < self.params.max_range) & (f.confidence[::4, ::4] >= self.params.min_confidence)
+        v, u = np.mgrid[0:d.shape[0], 0:d.shape[1]] * 4.0 + 0.5
+        w = np.stack([(u - f.K[0, 2]) / f.K[0, 0] * d, (v - f.K[1, 2]) / f.K[1, 1] * d, d], -1) @ f.R.T + f.p
+        r = 2 * g
+        a = w[g:-g, r:] - w[g:-g, :-r]
+        b = w[r:, g:-g] - w[:-r, g:-g]
+        good = ok[g:-g, r:] & ok[g:-g, :-r] & ok[r:, g:-g] & ok[:-r, g:-g] & ok[g:-g, g:-g]
+        c = w[g:-g, g:-g]
+        good &= np.abs(c[..., 1] - self.height_at(c[..., 0], c[..., 2])) < 0.15
+        n = np.cross(a, b)[good]
+        n = n[np.abs(n[:, 1]) > 1e-9]
+        rise = -n[:, [0, 2]] / n[:, 1:2]
+        rise = rise[np.linalg.norm(rise - self.slope, axis=1) < 0.35]
+        if len(rise) < 150:
+            return
+        self._slopes_seen += 1
+        self.slope = self.slope + max(0.04, 1 / self._slopes_seen) * (np.median(rise, axis=0) - self.slope)
+        steep = float(np.linalg.norm(self.slope))
+        if steep > self.params.max_slope:
+            self.slope = self.slope * self.params.max_slope / steep
 
     # --- one picture -----------------------------------------------------------------------
 
@@ -118,23 +163,28 @@ class RoomMapper:
             self._find_floor((f.p[1] - world[..., 1])[ok], level[ok], float(f.p[1]))
             if self.floor is None:
                 return self._snapshot(f.t, t0, healthy=False, note="looking for the floor")
-        up = world[..., 1] - self.floor
-        near = up[level & (np.abs(up) < 0.08)]
-        if len(near) > 300:
-            self.floor += 0.2 * float(np.median(near))
-            up = world[..., 1] - self.floor
+            self._at = f.p[[0, 2]].copy()
+        self.floor = self.height_at(f.p[0], f.p[2])
+        self._at = f.p[[0, 2]].copy()
+        up = world[..., 1] - self.height_at(world[..., 0], world[..., 2])
+        near = level & (np.abs(up) < 0.08)
+        if near.sum() > 300:
+            self.floor += 0.2 * float(np.median(up[near]))
+            if pr.follow_slope:
+                self._follow_slope(f)
+            up = world[..., 1] - self.height_at(world[..., 0], world[..., 2])
 
         tol = pr.floor_tol + pr.floor_tol_per_m * z
         is_floor = ok & (np.abs(up) <= tol)
-        in_way = ok & (((up > tol) & (up < pr.robot_height)) | (up < -2.0 * tol))
+        in_way = ok & (((up > tol) & (up < pr.robot_height)) | (up < -pr.below * tol))
 
-        n = self.hit.shape[0]
+        rows, n = self.hit.shape
         ij = np.floor((world[..., [0, 2]] - self.origin) / pr.square).astype(int)
-        inside = (ij >= 0).all(axis=-1) & (ij < n).all(axis=-1)
+        inside = (ij >= 0).all(axis=-1) & (ij < (n, rows)).all(axis=-1)
         self.cut_off += int((is_floor & ~inside).sum()) > 200
         flat = ij[..., 1] * n + ij[..., 0]
-        something = np.bincount(flat[in_way & inside], minlength=n * n).reshape(n, n) >= pr.min_points
-        bare = (np.bincount(flat[is_floor & inside], minlength=n * n).reshape(n, n) > 0) & ~something
+        something = np.bincount(flat[in_way & inside], minlength=rows * n).reshape(rows, n) >= pr.min_points
+        bare = (np.bincount(flat[is_floor & inside], minlength=rows * n).reshape(rows, n) > 0) & ~something
         self.hit[something] = np.minimum(self.hit[something] + 1, pr.max_hits)
         self.hit[bare] = np.maximum(self.hit[bare] - 1, 0)
         self.floor_seen |= bare
@@ -170,6 +220,17 @@ class RoomMapper:
             return 0, 0, self.cols, self.rows
         return (max(0, int(xs.min()) - margin), max(0, int(ys.min()) - margin),
                 min(self.cols, int(xs.max()) + 1 + margin), min(self.rows, int(ys.max()) + 1 + margin))
+
+
+def outdoors(**more) -> MapperParams:
+    """For a street: it may slope, a kerb is a drop, and only what is near is trusted."""
+    return MapperParams(**{**dict(follow_slope=True, below=1.2, max_range=3.0), **more})
+
+
+def around(positions: np.ndarray, margin: float = 4.5) -> Tuple[float, float, float, float]:
+    """The area a walk can see, from the phone's positions (x, y, z)."""
+    lo, hi = positions[:, [0, 2]].min(axis=0) - margin, positions[:, [0, 2]].max(axis=0) + margin
+    return float(lo[0]), float(lo[1]), float(hi[0]), float(hi[1])
 
 
 def score(mapper: RoomMapper, room, samples: int = 7) -> dict:

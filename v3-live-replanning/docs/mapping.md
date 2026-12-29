@@ -41,11 +41,46 @@ A 25 m walk through an 8 × 6 m flat with two rooms and furniture, compared with
 python scripts/map_room.py --rendered --window
 ```
 
+## Robots in your video
+
+`augment.py` draws the virtual robots into the video of a recorded walk. They drive on the map made from that same recording, up to that moment.
+
+![Three pictures from rendered walks: robots, their routes and the known floor drawn into a flat and a street](v3-augment.jpg)
+
+*Rendered walks, not real recordings.* Green squares are floor the robots may use, the amber band is what stops them, and the small map shows the phone and the robots from above.
+
+```bash
+python scripts/augment.py recordings/NAME              # writes recordings/NAME-robots.mp4
+python scripts/augment.py recordings/NAME --outdoors   # for a street
+python scripts/augment.py --rendered street --out demo.mp4
+```
+
+- A robot disappears behind anything the phone's depth picture shows as nearer.
+- `--hide map,inset` leaves layers out: `robots`, `routes`, `map`, `inset` and `caption`. `--seed` gives other goals, `--robots` 1 to 8.
+- The caption says whether the scene is real or rendered.
+- It needs ffmpeg and the recording's `rgb.mp4`, and takes about five times as long as the video lasts.
+
+## Outdoors
+
+`--outdoors` (for `map_room.py` and `augment.py`) changes three things. The ground may slope, up to 15 %. A step down of more than 6 cm counts as a drop, so a road beside a pavement is off limits. Only readings within 3 m are used.
+
+On a rendered 24 m pavement with a 12 cm kerb, a house front, lamp posts and parked cars, with 2 % depth noise:
+
+| Street | Settings | Called free, but something is there | Road cells called free | Free floor found |
+|---|---|---|---|---|
+| Level | outdoor | 0 | 0 | 39 % |
+| 5 % slope | outdoor | 0 | 0 | 40 % |
+| 8 % slope | outdoor | 0 | 0 | 30 % |
+| Level | indoor | **21** | **2** | 49 % |
+| 5 % slope | indoor | **219** | **146** | 52 % |
+
+One walk each. **Sunlight isn't modelled:** a phone's LiDAR reaches about [5 m](https://www.nature.com/articles/s41598-021-01763-9), and bright sun may shorten that. Shade or an overcast day is the safer first try.
+
 ## With an iPhone
 
 This needs a model with LiDAR: a Pro from the 12 Pro onwards. **Not yet tried with a real one.** The file format and axes were taken from the app's own documentation and source code.
 
-1. Install [Stray Scanner](https://apps.apple.com/app/id1557051662). It is free, and records depth and position to files.
+1. Install [Stray Scanner](https://apps.apple.com/app/id1557051662). It is free, and records depth, position and video to files.
 2. Hold the phone upright at chest height, tilted down so that it sees the floor 1 to 3 m ahead. Start recording.
 3. Walk slowly, about half a normal pace, and sweep the phone from side to side. Look into corners and behind furniture. End where you began. One or two minutes is enough for a room.
 4. Copy the recording's folder (the one with `odometry.csv` in it) to this folder's `recordings/`. Git ignores it.
@@ -57,13 +92,27 @@ python scripts/map_room.py recordings/NAME --window --save recordings/room.png
 
 It prints how much floor it found, and the command that opens your room in the simulator.
 
-**A recording shows the inside of your home**, including the colour video `rgb.mp4`. The mapper only takes the picture size from the video, so you can delete it before copying.
+**A recording shows the inside of your home**, including the colour video `rgb.mp4`. The map doesn't need the video, but drawing robots into it does, so keep it if you want that.
+
+**On a street** it also shows passers-by and number plates. Keep those recordings to yourself, or blur them before sharing. Watch the traffic, not the screen.
+
+### Which app?
+
+Compared in December 2026, from their store pages, documentation and source code. Only Stray Scanner's files can be read here so far.
+
+| App | Cost | Colour | Position | Good for |
+|---|---|---|---|---|
+| **[Stray Scanner](https://apps.apple.com/app/id1557051662)** | free | full video | the phone's own, may drift | Map and robots in the video. **Start here.** |
+| **[RTAB-Map](https://apps.apple.com/app/id1564774365)** | free, open source | pictures | corrected when you return to a place | Long corridors, if drift turns out to be a problem. |
+| **[Record3D](https://apps.apple.com/app/id1477716895)** | trial, then paid | video | the phone's own | Live over USB, for a later step. |
+| **[Polycam](https://apps.apple.com/app/id1532482376)** | free and paid plans | selected pictures | corrected | Nicer 3D models. [Raw data](https://github.com/PolyCam/polyform) needs its developer mode, switched on before the scan. |
 
 ## Known limits
 
 - **Drift** isn't corrected (see above).
 - **Glass and mirrors:** LiDAR looks through glass and into mirrors, so they can be missing from the map, or show a room that isn't there.
-- **Low things:** anything under about 5 cm counts as floor, such as cables and rugs.
+- **Low things:** anything under about 5 cm counts as floor, such as cables, rugs and lowered kerbs.
 - **Hidden floor** stays unknown until someone looks at it, also behind and under furniture.
-- **The map has a fixed largest size** (16 × 16 m by default, `--size` changes it). The command says so when the room goes on beyond it.
+- **The map covers the walk plus 4.5 m on every side.**
+- **Slopes and kerbs** need `--outdoors`. Stairs and ramps that change along the way aren't handled.
 - **The grid follows the phone**, not the walls: start facing along a wall, or the walls will look like stairs.

@@ -12,9 +12,10 @@ from collections import deque
 from dataclasses import dataclass
 from typing import Deque, Dict, List, Optional, Set, Tuple
 
+import numpy as np
+
 from engine import deterministic_planner
 from engine.live import LiveEngine
-from planner.grid import Grid, distances_to
 from world import FREE, UNKNOWN, Snapshot
 from world.sync import MapSync
 
@@ -33,6 +34,7 @@ class RoomSettings:
     start_cells: int = 40                    # connected free cells needed before robots start
     rest_s: float = 0.5
     recent_s: float = 6.0                    # floor found this recently is where goals go first
+    goals: str = "recent"                    # or "ahead": in front of the phone, so the robots stay in the picture
     stale_s: float = 0.5
     trail: int = 400                         # how much of the walk is remembered for drawing
 
@@ -53,6 +55,7 @@ class RoomApp:
         self.arrivals = 0
         self.started: Dict[str, Cell] = {}           # moves started by the last step: robot -> cell
         self._arrived_at: Dict[str, float] = {}
+        self._sent_at: Dict[str, float] = {}
         self._next_tick: Optional[float] = None
 
     def step(self, f: WalkFrame) -> Snapshot:
@@ -87,8 +90,14 @@ class RoomApp:
 
     def _region(self, start: Cell) -> Dict[Cell, int]:
         """Known free cells that can be reached from `start`, with their distance."""
-        blocked = {(x, y) for x in range(self.mapper.cols) for y in range(self.mapper.rows)} - set(self.found_at)
-        return distances_to(Grid(self.mapper.rows, self.mapper.cols, blocked), start)
+        out, todo = {start: 0}, deque([start])
+        while todo:
+            x, y = c = todo.popleft()
+            for n in ((x + 1, y), (x - 1, y), (x, y + 1), (x, y - 1)):
+                if n in self.found_at and n not in out:
+                    out[n] = out[c] + 1
+                    todo.append(n)
+        return out
 
     def _start(self, t: float) -> None:
         st = self.settings
@@ -110,6 +119,8 @@ class RoomApp:
         eng, st = self.engine, self.settings
         for r in self.ids:
             lost = eng.goals[r] in self.sync.camera_walls    # something turned out to stand on the goal
+            if st.goals == "ahead" and not lost and self._behind(eng.goals[r]):
+                lost = t - self._sent_at.get(r, -9.0) > 1.5  # the phone has walked past it
             if not lost:
                 if eng.pos[r] != eng.goals[r] or r in eng.moving:
                     self._arrived_at.pop(r, None)
@@ -118,20 +129,44 @@ class RoomApp:
                     continue
             taken = set(eng.goals.values()) | set(eng.pos.values()) | eng.blocked
             reach = [c for c in self._region(eng.pos[r]) if c not in taken]
-            recent = [c for c in reach if t - self.found_at[c] <= st.recent_s]
+            if st.goals == "ahead":
+                recent = [c for c in reach if self._ahead(c)]
+            else:
+                recent = [c for c in reach if t - self.found_at[c] <= st.recent_s]
             if reach and eng.set_goal(r, self.rng.choice(sorted(recent or reach))):
                 self.arrivals += not lost
+                self._sent_at[r] = t
                 self._arrived_at.pop(r, None)
+
+    def _from_phone(self, c: Cell) -> Tuple[float, float]:
+        """How far ahead of the phone and how far to its side a cell is, in metres."""
+        f, m = self.frame, self.mapper
+        x = m.origin[0] + (c[0] + 0.5) * m.params.cell - f.p[0]
+        z = m.origin[1] + (c[1] + 0.5) * m.params.cell - f.p[2]
+        a = f.R[[0, 2], 2]                           # where the phone looks, or where the walk is going
+        if len(self.path) > 15:
+            walked = np.array(self.path[-1]) - np.array(self.path[-15])
+            a = walked if np.linalg.norm(walked) > 0.4 else a
+        a = a / max(1e-6, float(np.linalg.norm(a)))
+        return float(a[0] * x + a[1] * z), float(a[0] * z - a[1] * x)
+
+    def _ahead(self, c: Cell) -> bool:
+        far, side = self._from_phone(c)
+        return 1.2 < far < 3.5 and abs(side) < 0.45 * far
+
+    def _behind(self, c: Cell) -> bool:
+        return self._from_phone(c)[0] < 0.3
 
     # --- for showing ------------------------------------------------------------------------
 
-    def robot_xy(self, r: str) -> Tuple[float, float]:
-        """Where to draw a robot, in cells, part-way through its move."""
+    def robot_xy(self, r: str, t: Optional[float] = None) -> Tuple[float, float]:
+        """Where to draw a robot, in cells, part-way through its move. With a time, also between ticks."""
         eng = self.engine
         x, y = eng.pos[r]
         if r in eng.moving:
             _, left, (tx, ty) = eng.moving[r]
-            a = 1 - left / eng.speeds[r]
+            since = 0.0 if t is None else min(1.0, max(0.0, 1 - (self._next_tick - t) / self.settings.tick_s))
+            a = 1 - (left - since) / eng.speeds[r]
             x, y = x + (tx - x) * a, y + (ty - y) * a
         return x + 0.5, y + 0.5
 
