@@ -71,4 +71,11 @@ python scripts/train_floor.py                    # render the data, train the fl
 python scripts/improve_demo.py                   # one full turn of the self-improvement loop (about 4 minutes)
 ```
 
-`measure_crossings.py`, `measure_hand.py`, `measure_reroute.py` and `realism_report.py` in `scripts/` reproduce the tables in these documents.
+```bash
+python scripts/map_room.py --rendered --window   # map a rendered flat while walking through it
+python scripts/map_room.py recordings/NAME --window --save recordings/room.png    # the same from an iPhone recording
+```
+
+Options: `--cell` and `--robot-height` in metres, `--size` for the largest map, `--robots`. See [Mapping a room](mapping.md).
+
+`measure_mapping.py`, `measure_crossings.py`, `measure_hand.py`, `measure_reroute.py` and `realism_report.py` in `scripts/` reproduce the tables in these documents.

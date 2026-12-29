@@ -16,7 +16,8 @@
   (`robots_as_obstacles`; in M5 the engine's robots are virtual).
 - A robot whose own cell, or the cell it is moving into, turns BLOCKED or UNKNOWN
   is stopped: it doesn't start another move until a later snapshot lifts that,
-  however long the next one takes to come.
+  however long the next one takes to come. No other robot may follow it into that
+  cell either.
 - An unhealthy snapshot, or none for `stale_s` seconds, stops every robot. The map
   is left as it was: nothing new can be trusted, and robots aren't moving anyway.
 """
@@ -92,6 +93,7 @@ class MapSync:
         self.camera_walls |= set(rep.added)
         eng.set_obstacles(sorted(unknown - blocked), sorted(moving), windows)
         occupied = eng.occupied() if hasattr(eng, "occupied") else {r: {c} for r, c in eng.pos.items()}
+        eng.keep_out(sorted(bad & set().union(*occupied.values())) if occupied else [])
         rep.stopped = self._stop(sorted(r for r, cells in occupied.items() if cells & bad))
         return rep
 

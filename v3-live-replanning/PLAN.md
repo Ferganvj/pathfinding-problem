@@ -242,6 +242,17 @@ The classical pipeline from M4–M5 stays as the baseline, the fallback and a cr
 - *Learned while building it:* (1) a candidate must be tuned to the live model's miss count, otherwise it buys fewer false blocks with a few more misses and the gate rightly refuses it; (2) conformal calibration needs at least 49 sessions with obstacles before it may clear anything at 2 % risk; (3) numpy's maths library slows training 8-fold when it uses all cores on small matrices.
 - **Open:** a labelled test set and gate sessions from a real camera.
 
+### M9 · Mapping a room while walking
+*Added 2026-12-29.* So far the camera never moves. Here a phone with LiDAR is carried through a room and the map grows as it goes, which is what a robot in an unknown space has to do. It is one more map source: the planner, engine and safety rules stay as they are.
+
+The phone works out its own position (ARKit); the mapping is ours. Two apps give depth together with position: Stray Scanner records to files, and Record3D streams live over USB.
+
+- **M9a: map from a recorded walk.** *Done when:* on a rendered room with a known floor plan, no cell with something in it is called free when positions are exact; a person who walks past leaves nothing behind; robots never start a move into a cell that wasn't seen to be free; and a recording in the phone app's format gives the same map. **Built, all met, on rendered depth only.**
+  - *Found while building it:* the engine let a robot follow another into a cell that had turned bad under the first one, in the tick it left. This affected the table set-up too. Fixed with `keep_out()`.
+- **M9b: a real recording, and drift.** Positions that are off by a few percent are the one thing that makes the map unsafe (6 to 25 cells wrongly free in the tests). Match each picture against the map so far, and correct the position. Switchable, and measured against the uncorrected map. A first real recording should come before this, to see how large drift really is.
+- **M9c: live.** Stream depth and position while walking. Record3D's library works on Linux over USB; on WSL2 the phone has to be forwarded, or read on the Windows side.
+- **M9d: walk, then watch.** The phone, fixed up high, keeps part of the walked map up to date. A marker on the floor, seen in both steps, lines the two up.
+
 ## Not in v3's first steps
 - Continuous (non-grid) motion and detailed robot shapes.
 - More than one camera.

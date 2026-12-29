@@ -117,6 +117,7 @@ class LiveEngine(Engine):
         self.external: Set[str] = set()                              # robots whose moves end by finish_move()
         self._landed: Set[str] = set()
         self.halted: Set[str] = set()                                # robots that may not start a move, see halt()
+        self.no_entry: Set[Cell] = set()                             # cells no robot may move into, see keep_out()
         self.waiting_ticks = 0                                       # robot-ticks spent waiting at a cut
         self.passing: Set[Cell] = set()                              # cells moving obstacles with a forecast are in
         self.forecast: Dict[Cell, List[Tuple[int, int]]] = {}       # cell -> [(from tick, until tick)]
@@ -304,6 +305,17 @@ class LiveEngine(Engine):
         if new != self.halted:
             self.halted = new
             self._event("halt", robots=sorted(new))
+
+    def keep_out(self, cells: Sequence[Cell]) -> None:
+        """No robot starts a move into these cells until told otherwise (each call replaces the last).
+
+        For cells that turned bad under a robot: they can't be blocked while it is there,
+        but nobody may follow it in when it leaves.
+        """
+        new = {tuple(c) for c in cells if self._inside(c)}
+        if new != self.no_entry:
+            self.no_entry = new
+            self._event("keep_out", cells=sorted(list(c) for c in new))
 
     @property
     def arrived(self) -> bool:
@@ -849,7 +861,7 @@ class LiveEngine(Engine):
                 continue
             # Per-move shield, independent of the plan: next cell adjacent, free, unoccupied.
             if (abs(to[0] - self.pos[r][0]) + abs(to[1] - self.pos[r][1]) != 1 or to in self.blocked
-                    or to in self.passing or not self._inside(to) or cells.get(to, r) != r):
+                    or to in self.passing or to in self.no_entry or not self._inside(to) or cells.get(to, r) != r):
                 held.append(r)
                 continue
             self.moving[r] = (k, self.speeds[r], to)

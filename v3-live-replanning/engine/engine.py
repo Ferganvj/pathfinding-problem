@@ -475,6 +475,8 @@ class Engine:
                     eng.join(e["robot"], tup(e["cell"]))
                 elif e["kind"] == "absent":
                     eng.add_absent(e["robot"], tup(e["goal"]), e["speed"])
+                elif e["kind"] == "keep_out":
+                    eng.keep_out([tup(c) for c in e["cells"]])
                 elif e["kind"] == "halt":
                     eng.halt(e["robots"])
                 elif e["kind"] == "service":
