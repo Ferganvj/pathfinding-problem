@@ -72,7 +72,7 @@ All commands and options: [docs/running.md](docs/running.md).
 pip install -r requirements-dev.txt && python -m pytest tests
 ```
 
-About 500 tests, 10 to 20 minutes (`V3_QUICK=1` shortens the random ones). They include 2,000 random sequences of walls, goals, people and stalled robots, planners broken on purpose, and every robot failure listed in [docs/robots.md](docs/robots.md).
+About 540 tests, 10 to 20 minutes (`V3_QUICK=1` shortens the random ones). They include 2,000 random sequences of walls, goals, people and stalled robots, planners broken on purpose, and every robot failure listed in [docs/robots.md](docs/robots.md).
 
 ## In detail
 
@@ -84,6 +84,7 @@ About 500 tests, 10 to 20 minutes (`V3_QUICK=1` shortens the random ones). They 
 | [Learning](docs/learning.md) | The floor model and how it improves itself |
 | [Robots](docs/robots.md) | Protocol, safety rules, failures tested |
 | [Using an iPhone](docs/iphone.md) | Setting up a real table |
+| [Mapping while walking](docs/mapping.md) | In progress: a map from an iPhone carried through a room or a street, and the robots drawn into its video. Rendered walks only so far |
 | [Plan](PLAN.md) · [Reviews](REVIEW.md) | Why it is built this way, with sources |
 
 ## Known limits

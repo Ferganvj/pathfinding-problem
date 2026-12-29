@@ -147,6 +147,7 @@ v3-live-replanning/
   learn/              the learned model and its improvement loop
   robots/             protocol, reference firmware, fleet controller, simulated robots
   live/ sources/ world/   the camera loop and what connects it to the engine
+  mapping/            in progress: a map from a phone carried through a room
   scripts/ tests/     tools, measurements and the test suite
 ```
 

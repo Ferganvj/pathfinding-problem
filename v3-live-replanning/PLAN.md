@@ -1,6 +1,10 @@
 # v3 plan: live replanning, then the real world
 
-*Revised 2026-12-19 after two independent literature reviews ([REVIEW.md](REVIEW.md)), and extended with a machine-learning perception track. Sources for the design choices below are listed in REVIEW.md.*
+*Revised 2026-12-19 after two independent literature reviews ([REVIEW.md](REVIEW.md)), and extended with a machine-learning perception track. M9, mapping while walking, was added on 2026-12-29.*
+
+**Where it stands (2026-12-29):** M1 to M8 and M9a are built and tested on rendered pictures and simulated robots. Everything that needs a real camera, phone or robot is open.
+
+Sources for the design choices below are listed in REVIEW.md.
 
 ## Goal
 
@@ -24,15 +28,18 @@ Only "sense" changes between milestones. Everything after it is written once and
 
 ```
 v3-live-replanning/
-  planner/      CBS + space-time A*, LaCAM with a PIBT generator; no UI imports
-  world/        WorldState snapshots: grid (free/blocked/unknown), robots, goals, map version
-  engine/       replan triggers, fallback chain, plan validation, temporary goals
-  executor/     Action Dependency Graph (ADG) executor, commit cut, per-move shield, watchdogs
-  sources/      MapSource: MouseSource → ReplaySource → CameraSource → LearnedSource
-  perception/   calibration, homography, per-cell filtering; later the ML models
-  ui/           pygame app (60 FPS) with v2's floor-plan look
+  planner/      CBS + space-time A*, LaCAM with a PIBT generator, the fallback chain; no UI imports
+  engine/       replan triggers, plan validation, the dependency-graph executor, the planner process
+  world/        map snapshots (free/blocked/unknown), what applies them to the engine, tracking of moving things
+  sources/      where pictures come from: a camera or stream, a recording, the virtual table
+  perception/   calibration, detection, per-cell filtering, the renderer
+  learn/        the floor model, its training data, the gate and the improvement loop
+  robots/       signed protocol, reference firmware, fleet controller, simulated robots
+  mapping/      M9: a map from a phone carried through a room, robots drawn into its video
+  sim/  live/   the two pygame apps: the simulator and the camera window
+  docs/         one guide per part, with the measurements
   tests/        unit, property-based (Hypothesis), fault-injection and perception regression tests
-  scripts/      benchmark, GIF recording, data collection, training, evaluation
+  scripts/      apps, calibration, recording, training, benchmarks and measurements
 ```
 
 **MapSource** returns a full snapshot each time: `{timestamp, grid of free/blocked/unknown, source_healthy}`, and from M5b also `tracks` (moving obstacles with an estimated velocity). The engine works out what changed. "Unknown" (a hand in view, a hidden marker) counts as blocked, and if it touches a robot, that robot stops.
@@ -245,7 +252,7 @@ The classical pipeline from M4–M5 stays as the baseline, the fallback and a cr
 ### M9 · Mapping a room while walking
 *Added 2026-12-29.* So far the camera never moves. Here a phone with LiDAR is carried through a room and the map grows as it goes, which is what a robot in an unknown space has to do. It is one more map source: the planner, engine and safety rules stay as they are.
 
-The phone works out its own position (ARKit); the mapping is ours. Two apps give depth together with position: Stray Scanner records to files, and Record3D streams live over USB.
+The phone works out its own position (ARKit); the mapping is ours. Several apps give depth together with position ([compared here](docs/mapping.md#which-app)). Stray Scanner is used for recordings. Record3D is the candidate for live streaming, and RTAB-Map, which corrects its own drift, is the one to compare with in M9b.
 
 - **M9a: map from a recorded walk.** *Done when:* on a rendered room with a known floor plan, no cell with something in it is called free when positions are exact; a person who walks past leaves nothing behind; robots never start a move into a cell that wasn't seen to be free; and a recording in the phone app's format gives the same map. **Built, all met, on rendered depth only.**
   - *Found while building it:* the engine let a robot follow another into a cell that had turned bad under the first one, in the tick it left. This affected the table set-up too. Fixed with `keep_out()`.

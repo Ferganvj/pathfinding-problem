@@ -4,7 +4,7 @@ Walk through a room with a depth camera, and a floor map grows as you go. Virtua
 
 ![A phone's walk through a rendered flat: the map grows, and four robots follow into the second room](v3-mapping.gif)
 
-**Tested on a rendered flat only.** The depth pictures come from a renderer whose noise is a guess at how a phone's LiDAR behaves. No real recording has been through it yet.
+**Tested on a rendered flat and a rendered street only.** The depth pictures come from a renderer whose noise is a guess at how a phone's LiDAR behaves. No real recording has been through it yet.
 
 ## How it works
 
@@ -58,23 +58,24 @@ python scripts/augment.py --rendered street --out demo.mp4
 - A robot disappears behind anything the phone's depth picture shows as nearer.
 - `--hide map,inset` leaves layers out: `robots`, `routes`, `map`, `inset` and `caption`. `--seed` gives other goals, `--robots` 1 to 8.
 - The caption says whether the scene is real or rendered.
-- It needs ffmpeg and the recording's `rgb.mp4`, and takes about five times as long as the video lasts.
+- It needs ffmpeg and the recording's `rgb.mp4`, and takes about ten times as long as the video lasts at full iPhone resolution. `--seconds 10` makes a short trial first.
 
 ## Outdoors
 
 `--outdoors` (for `map_room.py` and `augment.py`) changes three things. The ground may slope, up to 15 %. A step down of more than 6 cm counts as a drop, so a road beside a pavement is off limits. Only readings within 3 m are used.
 
-On a rendered 24 m pavement with a 12 cm kerb, a house front, lamp posts and parked cars, with 2 % depth noise:
+On a rendered 24 m pavement with a 12 cm kerb, a house front, lamp posts and parked cars, with 2 % depth noise. Mean of three walks, with 927 free cells, 208 that have something in them, and 672 road cells checked (`scripts/measure_mapping.py --street`):
 
-| Street | Settings | Called free, but something is there | Road cells called free | Free floor found |
+| Slope | Settings | Called free, but something is there | Road cells called free | Free floor found |
 |---|---|---|---|---|
-| Level | outdoor | 0 | 0 | 39 % |
-| 5 % slope | outdoor | 0 | 0 | 40 % |
-| 8 % slope | outdoor | 0 | 0 | 30 % |
-| Level | indoor | **21** | **2** | 49 % |
-| 5 % slope | indoor | **219** | **146** | 52 % |
+| Level | outdoor | 0 | 0 | 41 % |
+| 5 % | outdoor | 0 | 0 | 40 % |
+| 8 % | outdoor | 0 | 0 | 36 % |
+| Level | indoor | **21** | **1** | 50 % |
+| 5 % | indoor | **213** | **144** | 54 % |
+| 8 % | indoor | **237** | **180** | 19 % |
 
-One walk each. **Sunlight isn't modelled:** a phone's LiDAR reaches about [5 m](https://www.nature.com/articles/s41598-021-01763-9), and bright sun may shorten that. Shade or an overcast day is the safer first try.
+The outdoor settings find less free floor, because they trust only what is near. **Sunlight isn't modelled:** a phone's LiDAR reaches about [5 m](https://www.nature.com/articles/s41598-021-01763-9), and bright sun may shorten that. Shade or an overcast day is the safer first try.
 
 ## With an iPhone
 

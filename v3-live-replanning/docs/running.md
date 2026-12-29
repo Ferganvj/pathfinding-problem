@@ -53,7 +53,7 @@ The live window on the virtual table (no camera needed). `--realism indoor|phone
 python scripts/calibrate.py sheets --out sheets.pdf
 ```
 
-Setting up a real rig: `sheets` writes an A4 PDF with everything to print, `photos` takes calibration photos from a stream, `check` says whether the rig is ready (`board` and `markers` write the sheets as images), `camera --images photos/` calibrates the lens, `table` writes the table spec to edit, and `reference clip/ --camera camera.json` takes the empty-table photo. `python scripts/record_session.py --device 0` records a session. `scripts/record_perception.py` re-records the perception GIF.
+Setting up a real rig: `sheets` writes an A4 PDF with everything to print, `photos` takes calibration photos from a stream, `check` says whether the rig is ready (`board` and `markers` write the sheets as images), `camera --images photos/` calibrates the lens, `table` writes the table spec to edit, and `reference clip/ --camera camera.json` takes the empty-table photo. `python scripts/record_session.py --device 0` records a session.
 
 ```bash
 python scripts/fetch_movingai.py
@@ -74,8 +74,10 @@ python scripts/improve_demo.py                   # one full turn of the self-imp
 ```bash
 python scripts/map_room.py --rendered --window   # map a rendered flat while walking through it
 python scripts/map_room.py recordings/NAME --window --save recordings/room.png    # the same from an iPhone recording
+python scripts/augment.py recordings/NAME        # draw the robots into the recording's own video (needs ffmpeg)
+python scripts/augment.py --rendered street      # the same without a phone
 ```
 
-Options: `--cell` and `--robot-height` in metres, `--outdoors` for a street, `--robots`. `augment.py recordings/NAME` draws the robots into the recording's video. See [Mapping a room](mapping.md).
+Both take `--outdoors` for a street and `--robots`. `map_room.py` also has `--cell` and `--robot-height` in metres. `augment.py` has `--hide` for layers, `--start` and `--seconds` for a part of the video, and `--size`, `--fps` and `--seed`. See [Mapping a room](mapping.md).
 
-`measure_mapping.py`, `measure_crossings.py`, `measure_hand.py`, `measure_reroute.py` and `realism_report.py` in `scripts/` reproduce the tables in these documents.
+`measure_mapping.py`, `measure_crossings.py`, `measure_hand.py`, `measure_reroute.py` and `realism_report.py` in `scripts/` reproduce the tables in these documents. The `record_*.py` scripts, apart from `record_session.py`, re-record the pictures. `view_record.py run.json` steps through a recorded engine run, for debugging.

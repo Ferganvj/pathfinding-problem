@@ -1,5 +1,7 @@
 # Using an iPhone as the camera
 
+This is about a phone fixed above a table. To carry it through a room or along a street instead, see [Mapping a room while walking](mapping.md): that needs no printing or taping, only a Pro model with LiDAR.
+
 The robots stay virtual: they drive on the map in the window, and plan around whatever your phone sees on a real table. Allow about an hour the first time, most of it printing and taping.
 
 **Not yet tried with a real phone.** The tools are tested against a fake one (a video stream of the rendered table over the network). If a step doesn't work, that is worth knowing: note what it printed.
